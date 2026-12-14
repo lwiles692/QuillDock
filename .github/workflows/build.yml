@@ -1,0 +1,144 @@
+name: Build and Package
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  check-syntax:
+    name: Check syntax module
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run syntax checks
+        run: ./script/check-syntax.sh
+
+  macos:
+    name: macOS (Universal)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' mac/Info.plist)"
+            echo "value=${ver}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build universal app
+        run: ./script/build_and_run.sh --build
+
+      - name: Package DMG installer
+        run: ./script/package-mac.sh "${{ steps.version.outputs.value }}"
+
+      - name: Upload macOS installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuillDock-macOS-universal
+          path: dist/QuillDock-*-macOS-universal.dmg
+          if-no-files-found: error
+
+  windows:
+    name: Windows (${{ matrix.arch }})
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            msvc_arch: x64
+          - arch: arm64
+            msvc_arch: amd64_arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $ver = $env:GITHUB_REF_NAME.TrimStart("v")
+          } else {
+            $rc = Get-Content -Raw windows\quill.rc
+            if ($rc -match 'VALUE\s+"ProductVersion",\s*"([^"]+)"') {
+              $ver = $Matches[1]
+            } else {
+              throw "Failed to read ProductVersion from windows\quill.rc"
+            }
+          }
+          "value=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Set up MSVC (${{ matrix.msvc_arch }})
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Build Windows binary
+        shell: cmd
+        run: script\build-windows.cmd
+
+      - name: Package Windows installer
+        shell: pwsh
+        run: ./script/package-windows.ps1 -Arch ${{ matrix.arch }} -Version "${{ steps.version.outputs.value }}"
+
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuillDock-Windows-${{ matrix.arch }}
+          path: |
+            dist/QuillDock-*-windows-${{ matrix.arch }}-setup.exe
+            dist/QuillDock-${{ matrix.arch }}.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [check-syntax, macos, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-artifacts
+        run: |
+          sha256sum QuillDock-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release-artifacts/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release-artifacts/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "QuillDock ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
