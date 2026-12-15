@@ -91,15 +91,15 @@ jobs:
       - name: Build Windows binary (${{ matrix.msvc_arch }})
         shell: cmd
         run: |
-          "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > "%RUNNER_TEMP%\vsinstalldir.txt"
+          "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > "%RUNNER_TEMP%\vs_root.txt"
           if errorlevel 1 exit /b 1
-          set "VSINSTALLDIR="
-          set /p VSINSTALLDIR=<"%RUNNER_TEMP%\vsinstalldir.txt"
-          if not defined VSINSTALLDIR (
+          set "VS_ROOT="
+          set /p VS_ROOT=<"%RUNNER_TEMP%\vs_root.txt"
+          if not defined VS_ROOT (
             echo Visual Studio installation not found.
             exit /b 1
           )
-          call "%VSINSTALLDIR%\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.msvc_arch }}
+          call "%VS_ROOT%\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.msvc_arch }}
           if errorlevel 1 exit /b 1
           call script\build-windows.cmd
 
