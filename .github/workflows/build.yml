@@ -3,7 +3,7 @@ name: Build and Package
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   check-syntax:
@@ -54,7 +54,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: QuillDock-macOS-arm64
-          path: dist/QuillDock-*-macOS-arm64.dmg
+          path: dist/QuillDock-${{ steps.version.outputs.value }}-macOS-arm64.dmg
           if-no-files-found: error
 
   windows:
@@ -77,7 +77,7 @@ jobs:
         shell: pwsh
         run: |
           if ($env:GITHUB_REF_TYPE -eq "tag") {
-            $ver = $env:GITHUB_REF_NAME.TrimStart("v")
+            $ver = $env:GITHUB_REF_NAME -replace '^v', ''
           } else {
             $rc = Get-Content -Raw windows\quill.rc
             if ($rc -match 'VALUE\s+"ProductVersion",\s*"([^"]+)"') {
@@ -112,14 +112,14 @@ jobs:
         with:
           name: QuillDock-Windows-${{ matrix.arch }}
           path: |
-            dist/QuillDock-*-windows-${{ matrix.arch }}-setup.exe
+            dist/QuillDock-${{ steps.version.outputs.value }}-windows-${{ matrix.arch }}-setup.exe
             dist/QuillDock-${{ matrix.arch }}.exe
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
     needs: [check-syntax, macos, windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -127,24 +127,40 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
+          pattern: QuillDock-*
           path: release-artifacts
           merge-multiple: true
 
-      - name: Generate SHA256 checksums
+      - name: Verify packages and generate SHA256 checksums
         working-directory: release-artifacts
         run: |
-          sha256sum QuillDock-* > SHA256SUMS.txt
+          shopt -s nullglob
+          files=(QuillDock-*)
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "No release packages found." >&2
+            exit 1
+          fi
+          ls -la "${files[@]}"
+          sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          shopt -s nullglob
+          assets=(release-artifacts/*)
           if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" release-artifacts/* --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release upload "${GITHUB_REF_NAME}" "${assets[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" release-artifacts/* \
-              --repo "${GITHUB_REPOSITORY}" \
-              --title "轻写 ${GITHUB_REF_NAME}" \
+            args=(
+              --repo "${GITHUB_REPOSITORY}"
+              --verify-tag
+              --title "轻写 ${GITHUB_REF_NAME}"
               --generate-notes
+            )
+            if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "${GITHUB_REF_NAME}" "${assets[@]}" "${args[@]}"
           fi
