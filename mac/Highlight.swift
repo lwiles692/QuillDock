@@ -114,7 +114,7 @@ extension Editor {
     language.imageHugsTitle = true
     language.target = self
     language.action = #selector(openLanguage)
-    language.toolTip = "代码高亮（⌘⇧L）"
+    language.toolTip = "代码高亮和 JSON 工具（⌘⇧L）"
     language.setAccessibilityLabel("代码高亮")
     language.title = " 自动  ⌄"
     text.chooseLanguage = { [weak self] in self?.openLanguage() }
@@ -130,6 +130,7 @@ extension Editor {
       item.target = self
       item.state = mode == highlight.mode ? .on : .off
     }
+    appendJSONActions(to:menu)
     menu.popUp(
       positioning: menu.items.first, at: NSPoint(x: 0, y: language.bounds.maxY + 3), in: language)
     window.makeFirstResponder(text)

@@ -10,6 +10,9 @@
 #include <dwmapi.h>
 #include <wchar.h>
 #include "highlight.h"
+#include "../syntax/json.h"
+#include <stdlib.h>
+#include <string.h>
 
 static const WCHAR className[] = L"QuillDock.Editor.1";
 static const WCHAR prefKey[] = L"Software\\QuillDock";
@@ -30,6 +33,7 @@ enum {
     ID_TOGGLE,
     ID_QUIT,
     ID_PREF = 50,
+    ID_JSON = 100,
     TRAY_EVENT = WM_APP + 5,
     REOPEN = WM_APP + 6
 };
@@ -43,6 +47,58 @@ static const struct {
 #define KEY_COUNT ((int)(sizeof(keys) / sizeof(keys[0])))
 static int unit(int value) { return MulDiv(value, (int)dpi, 96); }
 static BOOL down(int code) { return GetKeyState(code) < 0; }
+
+static BOOL jsonStatus;
+
+static void processJSON(int operation) {
+    if (composing)
+        return;
+    DWORD start = 0, end = 0;
+    SendMessageW(edit, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+    int count = GetWindowTextLengthW(edit);
+    BOOL selected = start != end;
+    if (!selected) {
+        start = 0;
+        end = (DWORD)count;
+    }
+    if (start > end || end > (DWORD)count)
+        return;
+    WCHAR *data = malloc(((size_t)count + 1) * sizeof(WCHAR));
+    if (!data || GetWindowTextW(edit, data, count + 1) != count) {
+        free(data);
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    QDJSON result = qd_json((const uint16_t *)data + start, end - start, operation, 1);
+    WCHAR message[160] = {0};
+    LPCWSTR scope = selected ? L"选区" : L"全文";
+    if (result.error) {
+        WCHAR detail[64] = {0};
+        MultiByteToWideChar(CP_UTF8, 0, result.error, -1, detail, 64);
+        swprintf(message, 160, L"%ls第 %u 行，第 %u 列 · %ls", scope, (unsigned)result.line,
+                 (unsigned)result.column, detail);
+    } else if (operation == QD_VALIDATE) {
+        swprintf(message, 160, L"%ls JSON 校验通过", scope);
+    } else if (result.length == end - start &&
+               !memcmp(result.text, data + start, result.length * sizeof(WCHAR))) {
+        swprintf(message, 160, L"%ls JSON 已%ls", scope, operation == QD_PRETTY ? L"格式化" : L"压缩");
+    } else if ((size_t)count - (end - start) + result.length >
+               (size_t)SendMessageW(edit, EM_GETLIMITTEXT, 0, 0)) {
+        lstrcpyW(message, L"JSON 输出过大");
+    } else {
+        // One native replacement preserves undo. Never put a selection on the clipboard.
+        SendMessageW(edit, EM_SETSEL, start, end);
+        SendMessageW(edit, EM_REPLACESEL, TRUE, (LPARAM)result.text);
+        SendMessageW(edit, EM_SETSEL, start, selected ? start + result.length : start);
+        SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+    }
+    if (message[0]) {
+        SetWindowTextW(frame, message);
+        jsonStatus = TRUE;
+    }
+    qd_json_free(result);
+    free(data);
+}
 
 static int mode = QD_AUTO;
 static void modeName(int code, WCHAR *out) {
@@ -63,11 +119,17 @@ static void chooseMode(void) {
         modeName(i, title);
         AppendMenuW(menu, MF_STRING | (i == mode ? MF_CHECKED : 0), i + 1, title);
     }
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, ID_JSON + QD_PRETTY, L"格式化 JSON\tCtrl+Shift+F");
+    AppendMenuW(menu, MF_STRING, ID_JSON + QD_COMPACT, L"压缩 JSON\tCtrl+Shift+M");
+    AppendMenuW(menu, MF_STRING, ID_JSON + QD_VALIDATE, L"校验 JSON\tCtrl+Shift+K");
     RECT bounds;
     GetWindowRect(languageButton, &bounds);
     UINT pick = (UINT)TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD, bounds.left,
                                      bounds.top, 0, frame, NULL);
     DestroyMenu(menu);
+    if (pick >= ID_JSON && pick <= ID_JSON + QD_VALIDATE)
+        processJSON((int)pick - ID_JSON);
     if (pick && pick <= QD_MODES) {
         mode = (int)pick - 1;
         modeName(mode, title);
@@ -436,6 +498,10 @@ static LRESULT CALLBACK windowProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             break;
         case ID_EDIT:
             if (HIWORD(w) == EN_CHANGE && copyButton) {
+                if (jsonStatus) {
+                    SetWindowTextW(frame, L"轻写");
+                    jsonStatus = FALSE;
+                }
                 int len = GetWindowTextLengthW(edit);
                 EnableWindow(copyButton, len > 0);
                 if (!composing && mode != QD_PLAIN) {
@@ -573,6 +639,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR args, int sho
     showEditor();
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        // Ctrl+M would otherwise translate to a stray carriage return.
+        if (msg.hwnd == edit && msg.message == WM_KEYDOWN && !composing && down(VK_CONTROL) &&
+            down(VK_SHIFT) && !down(VK_MENU)) {
+            int op = msg.wParam == 'F'   ? QD_PRETTY
+                     : msg.wParam == 'M' ? QD_COMPACT
+                     : msg.wParam == 'K' ? QD_VALIDATE
+                                         : -1;
+            if (op >= 0) {
+                if (!(msg.lParam & (1L << 30)))
+                    processJSON(op);
+                continue;
+            }
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

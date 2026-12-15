@@ -160,4 +160,52 @@ readclip
 cmp mixed actual
 echo "PASS automatic colors, plain mode, re-enable and unchanged clipboard text"
 
+# The previous test left the editor hidden.
+key ctrl+shift+space
+expect_show
+printf '%s' '{"id":9007199254740993,"id":"😀\u0041"}' > compact
+printf '{\n  "id": 9007199254740993,\n  "id": "😀\\u0041"\n}' > pretty
+replace(){
+  key ctrl+a
+  xclip -in -selection clipboard < "$1"
+  sleep .35
+  key ctrl+v
+}
+compare(){
+  key ctrl+a
+  key ctrl+c
+  readclip
+  cmp "$1" actual
+}
+replace compact
+key ctrl+shift+f
+compare pretty
+key ctrl+z
+compare compact
+echo "PASS two-space formatting and undo"
+printf '%s' '前言[1, 2]后' > body
+replace body
+key ctrl+Home
+key Right
+key Right
+for i in {1..6}; do key shift+Right; done
+key ctrl+shift+m
+key ctrl+c
+readclip
+printf '%s' '[1,2]' > expected
+cmp expected actual
+key ctrl+shift+k
+xdotool getwindowfocus getwindowname | grep '校验通过'
+printf '%s' '前言[1,2]后' > expected
+compare expected
+key ctrl+z
+compare body
+echo "PASS compact selection only, validate and undo"
+printf '{\n  "x":1,\n}' > broken
+replace broken
+key ctrl+shift+f
+xdotool getwindowfocus getwindowname | grep '第 3 行.*第 1 列'
+compare broken
+echo "PASS JSON error position and unchanged input"
+
 echo "All Windows checks passed"; echo "$output"

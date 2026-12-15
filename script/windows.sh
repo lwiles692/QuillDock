@@ -17,6 +17,6 @@ for arch in "${@:-x86_64}"; do
     *) echo "Use x86_64 or aarch64" >&2; exit 1 ;;
   esac
   "$ZIG" cc -target "$arch-windows-gnu" -Os -s -municode -Wl,--subsystem,windows -Wall -Wextra -Werror \
-    windows/main.c windows/highlight.c syntax/syntax.c .build/quill.res -o "dist/QuillDock-$suffix.exe" \
+    windows/main.c windows/highlight.c syntax/syntax.c syntax/json.c .build/quill.res -o "dist/QuillDock-$suffix.exe" \
     -luser32 -lgdi32 -lshell32 -l"advapi32" -ldwmapi
 done

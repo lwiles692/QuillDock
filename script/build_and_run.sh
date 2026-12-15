@@ -7,7 +7,7 @@ fi
 MODE="${1:-run}"
 mkdir -p .build dist
 APP="$PWD/dist/QuillDock.app"
-SOURCES=(mac/Highlight.swift mac/Editor.swift mac/Shortcuts.swift mac/main.swift)
+SOURCES=(mac/JSON.swift mac/Highlight.swift mac/Editor.swift mac/Shortcuts.swift mac/main.swift)
 if [[ "$MODE" == --test ]]; then
     APP="$PWD/.build/QuillDockChecks.app"
     SOURCES+=(-D CHECKS mac/Checks.swift)
@@ -22,7 +22,8 @@ cp LICENSE "$APP/Contents/Resources/"
 cp mac/QuillDock.icns "$APP/Contents/Resources/"
 compile() {
     xcrun clang -target "$1-apple-macosx13.0" -O2 -std=c17 -Wall -Wextra -c syntax/syntax.c -o ".build/lexer-$1.o"
-    xcrun swiftc -import-objc-header syntax/syntax.h ".build/lexer-$1.o" -swift-version 5 -O -target "$1-apple-macosx13.0" "${SOURCES[@]}" -o ".build/QuillDock-$1"
+    xcrun clang -target "$1-apple-macosx13.0" -O2 -std=c17 -Wall -Wextra -c syntax/json.c -o ".build/json-$1.o"
+    xcrun swiftc -import-objc-header mac/Bridge.h ".build/json-$1.o" ".build/lexer-$1.o" -swift-version 5 -O -target "$1-apple-macosx13.0" "${SOURCES[@]}" -o ".build/QuillDock-$1"
 }
 BIN="$APP/Contents/MacOS/QuillDock"
 if [[ "$MODE" == --build ]]; then

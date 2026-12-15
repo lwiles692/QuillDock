@@ -132,6 +132,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       withTitle: "查找", action: #selector(NSTextView.performTextFinderAction(_:)), keyEquivalent: "f"
     )
     find.tag = NSTextFinder.Action.showFindInterface.rawValue
+    editor.appendJSONActions(to:edit)
     for sub in [appMenu, edit] {
       let item = NSMenuItem()
       item.submenu = sub

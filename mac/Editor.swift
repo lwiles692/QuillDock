@@ -3,18 +3,22 @@ import AppKit
 final class Paper: NSTextView {
   var copyAndHide: (() -> Void)?
   var hideWindow: (() -> Void)?
+  var runJSON: ((Int) -> Void)?
   var chooseLanguage: (() -> Void)?
   var scaleText: ((Int) -> Void)?
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
-    if event.keyCode == 37
-      && event.modifierFlags.intersection([.control, .option, .command, .shift]) == [
-        .command, .shift,
-      ]
-    {
-      chooseLanguage?()
+    let flags = event.modifierFlags.intersection([.control, .option, .command, .shift])
+    if flags == [.command, .shift] {
+      switch event.keyCode {
+      case 37: chooseLanguage?()
+      case 3: runJSON?(Int(QD_PRETTY))
+      case 46: runJSON?(Int(QD_COMPACT))
+      case 40: runJSON?(Int(QD_VALIDATE))
+      default: return super.performKeyEquivalent(with: event)
+      }
       return true
     }
-    if event.modifierFlags.intersection([.control, .option, .command, .shift]) == .command {
+    if flags == .command {
       switch event.keyCode {
       case 36, 76:
         if !hasMarkedText() { copyAndHide?() }
@@ -116,6 +120,7 @@ final class Editor: NSObject, NSTextViewDelegate {
     text.typingAttributes[.paragraphStyle] = paragraph
     text.delegate = self
     text.scaleText = { [weak self] in self?.zoom($0) }
+    text.runJSON = { [weak self] in self?.processJSON($0) }
     text.copyAndHide = { [weak self] in self?.copyAll() }
     text.hideWindow = { [weak self] in self?.hide() }
     zoom(0)
@@ -177,6 +182,7 @@ final class Editor: NSObject, NSTextViewDelegate {
       ])
   }
   func textDidChange(_ notification: Notification) {
+    window.title = "轻写"
     updateAction()
     highlight.schedule()
   }

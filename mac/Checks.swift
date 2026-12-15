@@ -189,6 +189,41 @@ func runChecks(editor: Editor, shortcuts: Shortcuts) {
   win.performClose(nil)
   check(!win.isVisible && text.string == sample, "window close preserves only in memory")
   text.selectAll(nil)
+  editor.show()
+  let compact = #"{"id":9007199254740993,"id":"😀\u0041"}"#
+  let pretty = "{\n  \"id\": 9007199254740993,\n  \"id\": \"😀\\u0041\"\n}"
+  input(compact)
+  let mods: NSEvent.ModifierFlags = [.command, .shift]
+  key(3, "F", mods)
+  check(text.string == pretty, "format full JSON with two spaces")
+  key(6, "z")
+  check(text.string == compact, "format undo in one step")
+  let prefix = "请检查 📝\n"
+  let suffix = "\n结束。"
+  text.selectAll(nil)
+  input(prefix + pretty + suffix)
+  text.setSelectedRange(NSRange(location: prefix.utf16.count, length: pretty.utf16.count))
+  key(46, "M", mods)
+  check(
+    text.string == prefix + compact + suffix && text.selectedRange().length == compact.utf16.count,
+    "compact only selected JSON")
+  key(40, "K", mods)
+  check(
+    win.title.contains("校验通过") && text.string == prefix + compact + suffix,
+    "validate selection without rewriting")
+  key(6, "z")
+  check(text.string == prefix + pretty + suffix, "validation does not consume undo")
+  text.selectAll(nil)
+  let broken = "{\n  \"a\": 1,\n}"
+  input(broken)
+  text.setSelectedRange(NSRange(location: 1, length: 0))
+  key(3, "F", mods)
+  check(
+    win.title.contains("第 3 行") && win.title.contains("第 1 列") && text.string == broken
+      && text.selectedRange().location == 1,
+    "invalid input reports position, preserves text and caret")
+  snap("mac-json-error")
+  text.selectAll(nil)
   input("const live = 42")
   // Exercise the edit notification and delayed pass without forcing a render.
   DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
