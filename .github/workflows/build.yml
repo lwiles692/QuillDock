@@ -145,6 +145,6 @@ jobs:
           else
             gh release create "${GITHUB_REF_NAME}" release-artifacts/* \
               --repo "${GITHUB_REPOSITORY}" \
-              --title "QuillDock ${GITHUB_REF_NAME}" \
+              --title "轻写 ${GITHUB_REF_NAME}" \
               --generate-notes
           fi

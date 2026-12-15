@@ -22,7 +22,7 @@ ditto "$APP" "$STAGING/QuillDock.app"
 ln -s /Applications "$STAGING/Applications"
 
 hdiutil create \
-    -volname "QuillDock ${VERSION}" \
+    -volname "轻写 ${VERSION}" \
     -srcfolder "$STAGING" \
     -ov \
     -format UDZO \

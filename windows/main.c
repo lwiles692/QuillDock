@@ -184,7 +184,7 @@ static void initTray(void) {
     tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     tray.uCallbackMessage = TRAY_EVENT;
     tray.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
-    lstrcpyW(tray.szTip, L"轻写 · QuillDock");
+    lstrcpyW(tray.szTip, L"轻写");
     Shell_NotifyIconW(NIM_ADD, &tray);
 }
 static void menu(BOOL fromTray) {

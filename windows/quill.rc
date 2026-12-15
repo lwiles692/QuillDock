@@ -12,9 +12,9 @@ BEGIN
  BEGIN
   BLOCK "040904b0"
   BEGIN
-   VALUE "FileDescription", "QuillDock - 轻写"
+   VALUE "FileDescription", "轻写"
    VALUE "FileVersion", "1.2.0"
-   VALUE "ProductName", "QuillDock"
+   VALUE "ProductName", "轻写"
    VALUE "ProductVersion", "1.2.0"
   END
  END

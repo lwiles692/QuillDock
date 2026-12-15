@@ -16,8 +16,11 @@ if [[ "$MODE" != --build && "$MODE" != --test ]]; then
     # End only the development instance, leaving other copies alone.
     pkill -fx "$APP/Contents/MacOS/QuillDock" 2>/dev/null || true
 fi
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Base.lproj" "$APP/Contents/Resources/en.lproj" "$APP/Contents/Resources/zh-Hans.lproj"
 cp mac/Info.plist "$APP/Contents/"
+cp mac/InfoPlist.strings "$APP/Contents/Resources/Base.lproj/"
+cp mac/InfoPlist.strings "$APP/Contents/Resources/en.lproj/"
+cp mac/InfoPlist.strings "$APP/Contents/Resources/zh-Hans.lproj/"
 cp LICENSE "$APP/Contents/Resources/"
 cp mac/QuillDock.icns "$APP/Contents/Resources/"
 compile() {

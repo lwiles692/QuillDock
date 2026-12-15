@@ -1,4 +1,4 @@
-#ifndef AppVersion
+﻿#ifndef AppVersion
   #define AppVersion "1.1.0"
 #endif
 #ifndef AppArch
@@ -13,13 +13,13 @@
 
 [Setup]
 AppId={{8F5E3F24-6E6A-4B8F-9B61-5E8C3B9D1E42}
-AppName=QuillDock
-AppVerName=QuillDock {#AppVersion}
+AppName=轻写
+AppVerName=轻写 {#AppVersion}
 AppVersion={#AppVersion}
-AppPublisher=QuillDock
+AppPublisher=轻写
 AppMutex=Local\QuillDock.Editor.1
 DefaultDirName={autopf}\QuillDock
-DefaultGroupName=QuillDock
+DefaultGroupName=轻写
 DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
 PrivilegesRequired=lowest
@@ -54,8 +54,8 @@ Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "QuillDock.exe"; Flags: igno
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\QuillDock"; Filename: "{app}\QuillDock.exe"
-Name: "{autodesktop}\QuillDock"; Filename: "{app}\QuillDock.exe"; Tasks: desktopicon
+Name: "{autoprograms}\轻写"; Filename: "{app}\QuillDock.exe"
+Name: "{autodesktop}\轻写"; Filename: "{app}\QuillDock.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\QuillDock.exe"; Description: "{cm:LaunchProgram,QuillDock}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\QuillDock.exe"; Description: "{cm:LaunchProgram,轻写}"; Flags: nowait postinstall skipifsilent
