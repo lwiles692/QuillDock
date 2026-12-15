@@ -27,7 +27,7 @@ jobs:
         run: ./script/check-syntax.sh
 
   macos:
-    name: macOS (Universal)
+    name: macOS (Apple Silicon)
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -44,7 +44,7 @@ jobs:
             echo "value=${ver}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build universal app
+      - name: Build Apple Silicon app
         run: ./script/build_and_run.sh --build
 
       - name: Package DMG installer
@@ -53,8 +53,8 @@ jobs:
       - name: Upload macOS installer
         uses: actions/upload-artifact@v7
         with:
-          name: QuillDock-macOS-universal
-          path: dist/QuillDock-*-macOS-universal.dmg
+          name: QuillDock-macOS-arm64
+          path: dist/QuillDock-*-macOS-arm64.dmg
           if-no-files-found: error
 
   windows:

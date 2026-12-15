@@ -28,8 +28,7 @@ compile() {
 BIN="$APP/Contents/MacOS/QuillDock"
 if [[ "$MODE" == --build ]]; then
     compile arm64
-    compile x86_64
-    xcrun lipo -create .build/QuillDock-{arm64,x86_64} -output "$BIN"
+    cp .build/QuillDock-arm64 "$BIN"
 else
     compile "$(uname -m)"
     cp ".build/QuillDock-$(uname -m)" "$BIN"

@@ -14,7 +14,7 @@ if [[ ! -d "$APP" ]]; then
 fi
 
 STAGING="$PWD/.build/dmg-staging"
-DMG="$PWD/dist/QuillDock-${VERSION}-macOS-universal.dmg"
+DMG="$PWD/dist/QuillDock-${VERSION}-macOS-arm64.dmg"
 
 rm -rf "$STAGING" "$DMG"
 mkdir -p "$STAGING"
