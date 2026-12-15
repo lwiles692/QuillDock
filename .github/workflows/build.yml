@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Run syntax checks
         run: ./script/check-syntax.sh
@@ -31,7 +31,7 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Resolve version
         id: version
@@ -51,7 +51,7 @@ jobs:
         run: ./script/package-mac.sh "${{ steps.version.outputs.value }}"
 
       - name: Upload macOS installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: QuillDock-macOS-universal
           path: dist/QuillDock-*-macOS-universal.dmg
@@ -70,7 +70,7 @@ jobs:
             msvc_arch: amd64_arm64
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Resolve version
         id: version
@@ -88,21 +88,27 @@ jobs:
           }
           "value=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Set up MSVC (${{ matrix.msvc_arch }})
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: ${{ matrix.msvc_arch }}
-
-      - name: Build Windows binary
+      - name: Build Windows binary (${{ matrix.msvc_arch }})
         shell: cmd
-        run: script\build-windows.cmd
+        run: |
+          "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > "%RUNNER_TEMP%\vsinstalldir.txt"
+          if errorlevel 1 exit /b 1
+          set "VSINSTALLDIR="
+          set /p VSINSTALLDIR=<"%RUNNER_TEMP%\vsinstalldir.txt"
+          if not defined VSINSTALLDIR (
+            echo Visual Studio installation not found.
+            exit /b 1
+          )
+          call "%VSINSTALLDIR%\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.msvc_arch }}
+          if errorlevel 1 exit /b 1
+          call script\build-windows.cmd
 
       - name: Package Windows installer
         shell: pwsh
         run: ./script/package-windows.ps1 -Arch ${{ matrix.arch }} -Version "${{ steps.version.outputs.value }}"
 
       - name: Upload Windows packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: QuillDock-Windows-${{ matrix.arch }}
           path: |
@@ -119,7 +125,7 @@ jobs:
       contents: write
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-artifacts
           merge-multiple: true
