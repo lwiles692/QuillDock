@@ -8,3 +8,6 @@ mkdir -p .build
 "${CC:-cc}" -Wall -Wextra -Werror -std=c17 -O1 -g -fsanitize=address,undefined \
   syntax/json.c syntax/check_json.c -o .build/check-json
 .build/check-json
+"${CC:-cc}" -Wall -Wextra -Werror -std=c17 -O1 -g -fsanitize=address,undefined \
+  syntax/edit.c syntax/check_edit.c -o .build/check-edit
+.build/check-edit

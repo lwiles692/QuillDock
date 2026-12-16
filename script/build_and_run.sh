@@ -26,7 +26,8 @@ cp mac/QuillDock.icns "$APP/Contents/Resources/"
 compile() {
     xcrun clang -target "$1-apple-macosx13.0" -O2 -std=c17 -Wall -Wextra -c syntax/syntax.c -o ".build/lexer-$1.o"
     xcrun clang -target "$1-apple-macosx13.0" -O2 -std=c17 -Wall -Wextra -c syntax/json.c -o ".build/json-$1.o"
-    xcrun swiftc -import-objc-header mac/Bridge.h ".build/json-$1.o" ".build/lexer-$1.o" -swift-version 5 -O -target "$1-apple-macosx13.0" "${SOURCES[@]}" -o ".build/QuillDock-$1"
+    xcrun clang -target "$1-apple-macosx13.0" -O2 -std=c17 -Wall -Wextra -c syntax/edit.c -o ".build/edit-$1.o"
+    xcrun swiftc -import-objc-header mac/Bridge.h ".build/json-$1.o" ".build/lexer-$1.o" ".build/edit-$1.o" -swift-version 5 -O -target "$1-apple-macosx13.0" "${SOURCES[@]}" -o ".build/QuillDock-$1"
 }
 BIN="$APP/Contents/MacOS/QuillDock"
 if [[ "$MODE" == --build ]]; then

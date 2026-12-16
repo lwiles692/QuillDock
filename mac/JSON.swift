@@ -19,6 +19,7 @@ extension Editor {
 
   func processJSON(_ operation: Int) {
     guard !text.hasMarkedText(), text.selectedRanges.count == 1 else { return }
+    text.clearCursors()
     let selection = text.selectedRange()
     let source = text.string as NSString
     let range = selection.length > 0 ? selection : NSRange(location: 0, length: source.length)

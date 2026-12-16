@@ -6,6 +6,12 @@ final class Paper: NSTextView {
   var runJSON: ((Int) -> Void)?
   var chooseLanguage: (() -> Void)?
   var scaleText: ((Int) -> Void)?
+  // Sorted caret positions while multi-line editing; primary is the blinking one.
+  private var cursors: [Int] = []
+  private var primary = 0
+  private var applyingEdit = false
+  private var multi: Bool { cursors.count > 1 }
+
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
     let flags = event.modifierFlags.intersection([.control, .option, .command, .shift])
     if flags == [.command, .shift] {
@@ -16,12 +22,16 @@ final class Paper: NSTextView {
       case 40: runJSON?(Int(QD_VALIDATE))
       default: return super.performKeyEquivalent(with: event)
       }
+      clearCursors()
       return true
     }
     if flags == .command {
       switch event.keyCode {
       case 36, 76:
-        if !hasMarkedText() { copyAndHide?() }
+        if !hasMarkedText() {
+          clearCursors()
+          copyAndHide?()
+        }
         return true
       case 24, 69:
         scaleText?(1)
@@ -37,11 +47,264 @@ final class Paper: NSTextView {
     }
     return super.performKeyEquivalent(with: event)
   }
+  override func keyDown(with event: NSEvent) {
+    let flags = event.modifierFlags.intersection([.control, .option, .command, .shift])
+    if !hasMarkedText() {
+      if flags == [.option, .shift], event.keyCode == 34 {  // Option + Shift + I
+        if !addLineCursors() { NSSound.beep() }
+        return
+      }
+      if event.keyCode == 48, flags.isEmpty || flags == [.shift] {  // Tab / Shift + Tab
+        if multi {
+          if flags.isEmpty {
+            multiInsert("  ")
+          } else {
+            clearCursors()
+            indent(outdent: true)
+          }
+        } else {
+          indent(outdent: !flags.isEmpty)
+        }
+        return
+      }
+    }
+    super.keyDown(with: event)
+  }
+  override func doCommand(by selector: Selector) {
+    if !hasMarkedText() {
+      if multi {
+        switch selector {
+        case #selector(insertNewline(_:)):
+          multiInsert("\n")
+          return
+        case #selector(deleteBackward(_:)):
+          multiDelete(forward: false)
+          return
+        case #selector(deleteForward(_:)):
+          multiDelete(forward: true)
+          return
+        case #selector(moveLeft(_:)):
+          moveCursors(QD_MOVE_LEFT)
+          return
+        case #selector(moveRight(_:)):
+          moveCursors(QD_MOVE_RIGHT)
+          return
+        case #selector(moveUp(_:)):
+          moveCursors(QD_MOVE_UP)
+          return
+        case #selector(moveDown(_:)):
+          moveCursors(QD_MOVE_DOWN)
+          return
+        case #selector(moveToBeginningOfLine(_:)), #selector(moveToLeftEndOfLine(_:)):
+          moveCursors(QD_MOVE_HOME)
+          return
+        case #selector(moveToEndOfLine(_:)), #selector(moveToRightEndOfLine(_:)):
+          moveCursors(QD_MOVE_END)
+          return
+        case #selector(insertTab(_:)):
+          multiInsert("  ")
+          return
+        case #selector(insertBacktab(_:)):
+          clearCursors()
+          indent(outdent: true)
+          return
+        case #selector(cancelOperation(_:)):
+          clearCursors()
+          return
+        default:
+          clearCursors()
+        }
+      } else if selector == #selector(insertTab(_:)) {
+        indent(outdent: false)
+        return
+      } else if selector == #selector(insertBacktab(_:)) {
+        indent(outdent: true)
+        return
+      }
+    }
+    super.doCommand(by: selector)
+  }
+  override func insertText(_ string: Any, replacementRange: NSRange) {
+    if multi && !applyingEdit && !hasMarkedText() {
+      let value = (string as? String) ?? (string as? NSAttributedString)?.string ?? ""
+      multiInsert(value)
+      return
+    }
+    super.insertText(string, replacementRange: replacementRange)
+  }
+  override func setMarkedText(
+    _ string: Any, selectedRange: NSRange, replacementRange: NSRange
+  ) {
+    clearCursors()
+    super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+  }
+  override func mouseDown(with event: NSEvent) {
+    clearCursors()
+    super.mouseDown(with: event)
+  }
+  override func didChangeText() {
+    super.didChangeText()
+    if !applyingEdit { clearCursors() }
+  }
   override func cancelOperation(_ sender: Any?) {
+    if multi {
+      clearCursors()
+      return
+    }
     if hasMarkedText() { super.cancelOperation(sender) } else { hideWindow?() }
   }
+
+  func clearCursors() {
+    guard !cursors.isEmpty else { return }
+    cursors = []
+    primary = 0
+    needsDisplay = true
+  }
+
+  private func setCursors(_ positions: [Int], primary: Int) {
+    guard !positions.isEmpty else {
+      clearCursors()
+      return
+    }
+    cursors = positions
+    self.primary = min(max(0, primary), positions.count - 1)
+    setSelectedRange(NSRange(location: positions[self.primary], length: 0))
+    scrollRangeToVisible(selectedRange())
+    needsDisplay = true
+  }
+
+  // Cursor at the end of every line touched by a multi-line selection.
+  @discardableResult
+  func addLineCursors() -> Bool {
+    let source = Array(string.utf16)
+    let selection = selectedRange()
+    var found: UnsafeMutablePointer<Int>?
+    let count = qd_line_ends(
+      source, source.count, selection.location, selection.location + selection.length, &found)
+    defer { free(found) }
+    guard count > 1, let list = found else { return false }
+    setCursors((0..<count).map { list[$0] }, primary: count - 1)
+    return true
+  }
+
+  private func replace(_ edit: QDEdit) {
+    let replacement: String
+    if let buffer = edit.text, edit.length > 0 {
+      replacement = String(
+        decoding: UnsafeBufferPointer(start: buffer, count: edit.length), as: UTF16.self)
+    } else {
+      replacement = ""
+    }
+    applyingEdit = true
+    breakUndoCoalescing()
+    let undo = undoManager
+    undo?.beginUndoGrouping()
+    super.insertText(
+      replacement, replacementRange: NSRange(location: edit.start, length: edit.end - edit.start))
+    breakUndoCoalescing()
+    undo?.endUndoGrouping()
+    applyingEdit = false
+  }
+
+  @discardableResult
+  func indent(outdent: Bool) -> Bool {
+    guard !hasMarkedText() else { return false }
+    clearCursors()
+    let source = Array(string.utf16)
+    let selection = selectedRange()
+    var edit = QDEdit()
+    defer { qd_edit_free(&edit) }
+    guard
+      qd_indent(
+        source, source.count, selection.location, selection.location + selection.length,
+        outdent ? 1 : 0, &edit) != 0
+    else { return false }
+    replace(edit)
+    setSelectedRange(
+      NSRange(location: edit.positions[0], length: edit.positions[1] - edit.positions[0]))
+    scrollRangeToVisible(selectedRange())
+    return true
+  }
+
+  private func multiInsert(_ text: String) {
+    guard multi else { return }
+    let source = Array(string.utf16)
+    let insert = Array(text.utf16)
+    var edit = QDEdit()
+    defer { qd_edit_free(&edit) }
+    guard
+      qd_multi_insert(
+        source, source.count, cursors, cursors.count, insert, insert.count, &edit) != 0
+    else { return }
+    replace(edit)
+    setCursors((0..<edit.count).map { edit.positions[$0] }, primary: primary)
+  }
+
+  private func moveCursors(_ direction: Int) {
+    guard multi else { return }
+    let source = Array(string.utf16)
+    var found: UnsafeMutablePointer<Int>?
+    let count = qd_move_cursors(
+      source, source.count, cursors, cursors.count, Int32(direction), &found)
+    defer { free(found) }
+    guard count > 0, let list = found else { return }
+    setCursors((0..<count).map { list[$0] }, primary: primary)
+  }
+
+  private func multiDelete(forward: Bool) {
+    guard multi else { return }
+    let source = Array(string.utf16)
+    var edit = QDEdit()
+    defer { qd_edit_free(&edit) }
+    guard
+      qd_multi_delete(
+        source, source.count, cursors, cursors.count, forward ? 1 : 0, &edit) != 0
+    else { return }
+    replace(edit)
+    setCursors((0..<edit.count).map { edit.positions[$0] }, primary: primary)
+  }
+
+  private func caretRect(_ position: Int, _ layout: NSLayoutManager, _ container: NSTextContainer)
+    -> NSRect
+  {
+    let origin = textContainerOrigin
+    let width: CGFloat = 1.5
+    let length = textStorage?.length ?? 0
+    if length > 0 {
+      if position >= length {
+        let extra = layout.extraLineFragmentRect
+        if extra.height > 0 {
+          return NSRect(
+            x: origin.x + extra.minX, y: origin.y + extra.minY, width: width, height: extra.height)
+        }
+        let glyph = layout.numberOfGlyphs - 1
+        let fragment = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let bounds = layout.boundingRect(
+          forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+        return NSRect(
+          x: origin.x + bounds.maxX, y: origin.y + fragment.minY, width: width,
+          height: fragment.height)
+      }
+      let glyph = layout.glyphIndexForCharacter(at: position)
+      let fragment = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+      let point = layout.location(forGlyphAt: glyph)
+      return NSRect(
+        x: origin.x + point.x, y: origin.y + fragment.minY, width: width, height: fragment.height)
+    }
+    let base = font ?? NSFont.systemFont(ofSize: 16)
+    return NSRect(
+      x: origin.x + container.lineFragmentPadding, y: origin.y, width: width,
+      height: base.ascender - base.descender)
+  }
+
   override func draw(_ dirtyRect: NSRect) {
     super.draw(dirtyRect)
+    if !cursors.isEmpty, let layout = layoutManager, let container = textContainer {
+      NSColor.controlAccentColor.setFill()
+      for (index, position) in cursors.enumerated() where index != primary {
+        NSBezierPath(rect: caretRect(position, layout, container)).fill()
+      }
+    }
     if (textStorage?.length ?? 0) == 0 {
       let point = NSPoint(
         x: textContainerInset.width + (textContainer?.lineFragmentPadding ?? 0) + 1,

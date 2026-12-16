@@ -208,4 +208,47 @@ xdotool getwindowfocus getwindowname | grep '第 3 行.*第 1 列'
 compare broken
 echo "PASS JSON error position and unchanged input"
 
+# Tab indentation and cursors on every selected line end.
+key ctrl+a
+xdotool type --delay 35 'one'
+key Return
+xdotool type --delay 35 'two'
+key Return
+xdotool type --delay 35 'three'
+key ctrl+a
+key Tab
+key ctrl+a
+key ctrl+c
+readclip
+printf '  one\n  two\n  three' > expected
+cmp expected actual
+echo "PASS Tab indents selected lines"
+key ctrl+a
+key shift+Tab
+key ctrl+a
+key ctrl+c
+readclip
+printf 'one\ntwo\nthree' > expected
+cmp expected actual
+echo "PASS Shift + Tab outdents selected lines"
+key ctrl+a
+key alt+shift+i
+xdotool type --delay 35 '!'
+key ctrl+a
+key ctrl+c
+readclip
+printf 'one!\ntwo!\nthree!' > expected
+cmp expected actual
+echo "PASS Alt + Shift + I edits every selected line end"
+key ctrl+a
+key alt+shift+i
+key Left
+xdotool type --delay 35 '?'
+key ctrl+a
+key ctrl+c
+readclip
+printf 'one?!\ntwo?!\nthree?!' > expected
+cmp expected actual
+echo "PASS arrow keys move every cursor and keep multi-line editing"
+
 echo "All Windows checks passed"; echo "$output"

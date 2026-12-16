@@ -11,6 +11,7 @@
 #include <wchar.h>
 #include "highlight.h"
 #include "../syntax/json.h"
+#include "../syntax/edit.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -49,6 +50,10 @@ static int unit(int value) { return MulDiv(value, (int)dpi, 96); }
 static BOOL down(int code) { return GetKeyState(code) < 0; }
 
 static BOOL jsonStatus;
+#define MAX_CURSORS 256
+static size_t extraCursors[MAX_CURSORS];
+static int extraCount;
+static BOOL applyingEdit;
 
 static void processJSON(int operation) {
     if (composing)
@@ -109,6 +114,290 @@ static void modeName(int code, WCHAR *out) {
     else
         MultiByteToWideChar(CP_UTF8, 0, qd_name(code), -1, out, 32);
 }
+
+static WCHAR *readEditText(int *length) {
+    int count = GetWindowTextLengthW(edit);
+    if (count < 0)
+        return NULL;
+    WCHAR *buffer = malloc(((size_t)count + 1) * sizeof(WCHAR));
+    if (!buffer)
+        return NULL;
+    if (GetWindowTextW(edit, buffer, count + 1) != count) {
+        free(buffer);
+        return NULL;
+    }
+    *length = count;
+    return buffer;
+}
+
+static void clearCursors(void) {
+    if (!extraCount)
+        return;
+    extraCount = 0;
+    if (edit)
+        InvalidateRect(edit, NULL, FALSE);
+}
+
+static void replaceEditRange(size_t start, size_t end, const WCHAR *text) {
+    applyingEdit = TRUE;
+    SendMessageW(edit, EM_SETSEL, (WPARAM)(LONG)start, (LPARAM)(LONG)end);
+    SendMessageW(edit, EM_REPLACESEL, TRUE, (LPARAM)text);
+    applyingEdit = FALSE;
+}
+
+static int collectCursors(size_t *out, int *primary) {
+    DWORD start = 0, end = 0;
+    SendMessageW(edit, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+    if (start != end)
+        return 0;
+    int count = 0;
+    for (int i = 0; i < extraCount; i++)
+        out[count++] = extraCursors[i];
+    out[count++] = (size_t)start;
+    for (int i = 1; i < count; i++) {
+        size_t value = out[i];
+        int j = i - 1;
+        while (j >= 0 && out[j] > value) {
+            out[j + 1] = out[j];
+            j--;
+        }
+        out[j + 1] = value;
+    }
+    int unique = 0;
+    *primary = 0;
+    for (int i = 0; i < count; i++) {
+        if (unique && out[i] == out[unique - 1])
+            continue;
+        out[unique] = out[i];
+        if (out[i] == (size_t)start)
+            *primary = unique;
+        unique++;
+    }
+    return unique;
+}
+
+static void adoptCursors(const QDEdit *result, int primary) {
+    int count = (int)result->count;
+    if (count <= 0) {
+        clearCursors();
+        return;
+    }
+    if (primary < 0)
+        primary = 0;
+    if (primary >= count)
+        primary = count - 1;
+    int kept = 0;
+    for (int i = 0; i < count && kept < MAX_CURSORS; i++)
+        if (i != primary)
+            extraCursors[kept++] = result->positions[i];
+    extraCount = kept;
+    size_t caret = result->positions[primary];
+    SendMessageW(edit, EM_SETSEL, (WPARAM)(LONG)caret, (LPARAM)(LONG)caret);
+    SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+    InvalidateRect(edit, NULL, FALSE);
+}
+
+static void addLineCursors(void) {
+    if (composing)
+        return;
+    int length = 0;
+    WCHAR *buffer = readEditText(&length);
+    if (!buffer) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    DWORD start = 0, end = 0;
+    SendMessageW(edit, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+    size_t *positions = NULL;
+    size_t count = qd_line_ends((const uint16_t *)buffer, (size_t)length, (size_t)start, (size_t)end,
+                                &positions);
+    free(buffer);
+    if (count < 2 || count > MAX_CURSORS) {
+        free(positions);
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    int kept = 0;
+    for (size_t i = 0; i + 1 < count; i++)
+        extraCursors[kept++] = positions[i];
+    size_t caret = positions[count - 1];
+    extraCount = kept;
+    free(positions);
+    SendMessageW(edit, EM_SETSEL, (WPARAM)(LONG)caret, (LPARAM)(LONG)caret);
+    SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+    InvalidateRect(edit, NULL, FALSE);
+}
+
+static void multiInsert(const WCHAR *text, size_t textLength) {
+    if (extraCount <= 0 || composing)
+        return;
+    int length = 0;
+    WCHAR *buffer = readEditText(&length);
+    if (!buffer)
+        return;
+    size_t cursors[MAX_CURSORS];
+    int primary = 0;
+    int count = collectCursors(cursors, &primary);
+    if (count < 2) {
+        free(buffer);
+        return;
+    }
+    QDEdit result;
+    int ok = qd_multi_insert((const uint16_t *)buffer, (size_t)length, cursors, (size_t)count,
+                             (const uint16_t *)text, textLength, &result);
+    free(buffer);
+    if (!ok) {
+        qd_edit_free(&result);
+        return;
+    }
+    replaceEditRange(result.start, result.end, result.text ? (const WCHAR *)result.text : L"");
+    adoptCursors(&result, primary);
+    qd_edit_free(&result);
+}
+
+static void multiDelete(int forward) {
+    if (extraCount <= 0 || composing)
+        return;
+    int length = 0;
+    WCHAR *buffer = readEditText(&length);
+    if (!buffer)
+        return;
+    size_t cursors[MAX_CURSORS];
+    int primary = 0;
+    int count = collectCursors(cursors, &primary);
+    if (count < 2) {
+        free(buffer);
+        return;
+    }
+    QDEdit result;
+    int ok = qd_multi_delete((const uint16_t *)buffer, (size_t)length, cursors, (size_t)count,
+                             forward ? 1 : 0, &result);
+    free(buffer);
+    if (!ok) {
+        qd_edit_free(&result);
+        return;
+    }
+    replaceEditRange(result.start, result.end, result.text ? (const WCHAR *)result.text : L"");
+    adoptCursors(&result, primary);
+    qd_edit_free(&result);
+}
+
+static void moveCursors(int key) {
+    if (extraCount <= 0 || composing)
+        return;
+    int direction = QD_MOVE_END;
+    if (key == VK_LEFT)
+        direction = QD_MOVE_LEFT;
+    else if (key == VK_RIGHT)
+        direction = QD_MOVE_RIGHT;
+    else if (key == VK_UP)
+        direction = QD_MOVE_UP;
+    else if (key == VK_DOWN)
+        direction = QD_MOVE_DOWN;
+    else if (key == VK_HOME)
+        direction = QD_MOVE_HOME;
+    int length = 0;
+    WCHAR *buffer = readEditText(&length);
+    if (!buffer)
+        return;
+    size_t cursors[MAX_CURSORS];
+    int primary = 0;
+    int count = collectCursors(cursors, &primary);
+    size_t *positions = NULL;
+    size_t moved = 0;
+    if (count >= 2)
+        moved = qd_move_cursors((const uint16_t *)buffer, (size_t)length, cursors, (size_t)count,
+                                direction, &positions);
+    free(buffer);
+    if (!moved) {
+        free(positions);
+        return;
+    }
+    if (primary >= (int)moved)
+        primary = (int)moved - 1;
+    int kept = 0;
+    for (size_t i = 0; i < moved; i++)
+        if ((int)i != primary && kept < MAX_CURSORS)
+            extraCursors[kept++] = positions[i];
+    size_t caret = positions[primary];
+    extraCount = kept;
+    free(positions);
+    SendMessageW(edit, EM_SETSEL, (WPARAM)(LONG)caret, (LPARAM)(LONG)caret);
+    SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+    InvalidateRect(edit, NULL, FALSE);
+}
+
+static void indentText(int outdent) {
+    if (composing)
+        return;
+    if (extraCount) {
+        if (!outdent) {
+            static const WCHAR unitText[] = L"  ";
+            multiInsert(unitText, 2);
+            return;
+        }
+        clearCursors();
+    }
+    DWORD start = 0, end = 0;
+    SendMessageW(edit, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+    int length = 0;
+    WCHAR *buffer = readEditText(&length);
+    if (!buffer)
+        return;
+    QDEdit result;
+    int ok = qd_indent((const uint16_t *)buffer, (size_t)length, (size_t)start, (size_t)end, outdent,
+                       &result);
+    free(buffer);
+    if (!ok) {
+        qd_edit_free(&result);
+        return;
+    }
+    replaceEditRange(result.start, result.end, result.text ? (const WCHAR *)result.text : L"");
+    SendMessageW(edit, EM_SETSEL, (WPARAM)(LONG)result.positions[0],
+                 (LPARAM)(LONG)result.positions[1]);
+    SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+    qd_edit_free(&result);
+}
+
+static void drawExtraCursors(HWND h) {
+    if (!extraCount || GetFocus() != h)
+        return;
+    HDC dc = GetDC(h);
+    if (!dc)
+        return;
+    HFONT oldFont = SelectObject(dc, fontText);
+    TEXTMETRICW metrics;
+    GetTextMetricsW(dc, &metrics);
+    RECT client;
+    GetClientRect(h, &client);
+    HBRUSH marker = CreateSolidBrush(RGB(74, 84, 213));
+    int width = unit(1);
+    for (int i = 0; i < extraCount; i++) {
+        size_t index = extraCursors[i];
+        LRESULT packed = SendMessageW(h, EM_POSFROMCHAR, (WPARAM)index, 0);
+        int x, y;
+        if (packed == -1) {
+            if (!index)
+                continue;
+            LRESULT last = SendMessageW(h, EM_POSFROMCHAR, (WPARAM)(index - 1), 0);
+            if (last == -1)
+                continue;
+            x = (short)LOWORD(last) + metrics.tmAveCharWidth;
+            y = (short)HIWORD(last);
+        } else {
+            x = (short)LOWORD(packed);
+            y = (short)HIWORD(packed);
+        }
+        if (y + metrics.tmHeight <= client.top || y >= client.bottom)
+            continue;
+        RECT bar = {x, y, x + width, y + metrics.tmHeight};
+        FillRect(dc, &bar, marker);
+    }
+    DeleteObject(marker);
+    SelectObject(dc, oldFont);
+    ReleaseDC(h, dc);
+}
+
 static void updateFonts(void);
 static void chooseMode(void) {
     HMENU menu = CreatePopupMenu();
@@ -405,21 +694,45 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         LRESULT result = CallWindowProcW(oldEdit, h, m, w, l);
         if (!composing && mode != QD_PLAIN)
             colorVisibleText(h, oldEdit, fontText, dark);
+        if (!composing)
+            drawExtraCursors(h);
         return result;
     }
     if (m == WM_IME_ENDCOMPOSITION || (m == WM_KILLFOCUS && composing))
         queueSyntax(h);
-    if (m == WM_IME_STARTCOMPOSITION)
+    if (m == WM_IME_STARTCOMPOSITION) {
         composing = TRUE;
+        clearCursors();
+    }
     if (m == WM_IME_ENDCOMPOSITION || m == WM_KILLFOCUS)
         composing = FALSE;
     if (m == WM_KEYDOWN && !composing && !down(VK_MENU)) {
+        if (extraCount && w == VK_ESCAPE) {
+            clearCursors();
+            return 0;
+        }
+        if (extraCount && w == VK_DELETE) {
+            multiDelete(1);
+            return 0;
+        }
+        if (extraCount && (w == VK_LEFT || w == VK_RIGHT || w == VK_UP || w == VK_DOWN || w == VK_HOME ||
+                           w == VK_END)) {
+            if (down(VK_SHIFT) || down(VK_CONTROL)) {
+                clearCursors();
+            } else {
+                moveCursors((int)w);
+                return 0;
+            }
+        }
+        if (extraCount && (w == VK_PRIOR || w == VK_NEXT))
+            clearCursors();
         if (w == VK_ESCAPE || (down(VK_CONTROL) && w == 'W')) {
             hideEditor();
             return 0;
         }
         if (down(VK_CONTROL)) {
             if (w == 'L' && down(VK_SHIFT)) {
+                clearCursors();
                 PostMessageW(frame, WM_COMMAND, ID_LANGUAGE, 0);
                 return 0;
             }
@@ -428,6 +741,7 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 return 0;
             }
             if (w == 'A') {
+                clearCursors();
                 SendMessageW(h, EM_SETSEL, 0, -1);
                 return 0;
             }
@@ -443,11 +757,36 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
         }
     }
-    if (m == WM_CHAR && !composing &&
-        (w == 27 || w == 10 || w == 12 || w == 1 || w == 23 || (w == 13 && down(VK_CONTROL))))
-        return 0;
+    if (m == WM_CHAR && !composing) {
+        if (extraCount) {
+            if (w == '\b') {
+                multiDelete(0);
+                return 0;
+            }
+            if (w == 13 || w == 10) {
+                multiInsert(L"\r\n", 2);
+                return 0;
+            }
+            if (w == '\t') {
+                multiInsert(L"  ", 2);
+                return 0;
+            }
+            if (w >= 32 && w != 127) {
+                WCHAR ch = (WCHAR)w;
+                multiInsert(&ch, 1);
+                return 0;
+            }
+        } else if (w == '\t') {
+            indentText((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+            return 0;
+        }
+        if (w == 27 || w == 10 || w == 12 || w == 1 || w == 23 || (w == 13 && down(VK_CONTROL)))
+            return 0;
+    }
+    if (m == WM_LBUTTONDOWN || m == WM_LBUTTONDBLCLK || m == WM_RBUTTONDOWN)
+        clearCursors();
     LRESULT result = CallWindowProcW(oldEdit, h, m, w, l);
-    if (!composing && mode != QD_PLAIN &&
+    if (!composing && (mode != QD_PLAIN || extraCount) &&
         (m == WM_KEYUP || m == WM_LBUTTONUP || m == WM_MOUSEWHEEL || m == WM_VSCROLL || m == WM_SETFOCUS ||
          m == WM_KILLFOCUS || m == EM_SETSEL))
         InvalidateRect(h, NULL, FALSE);
@@ -498,6 +837,8 @@ static LRESULT CALLBACK windowProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             break;
         case ID_EDIT:
             if (HIWORD(w) == EN_CHANGE && copyButton) {
+                if (!applyingEdit)
+                    clearCursors();
                 if (jsonStatus) {
                     SetWindowTextW(frame, L"轻写");
                     jsonStatus = FALSE;
@@ -639,6 +980,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR args, int sho
     showEditor();
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.hwnd == edit && msg.message == WM_SYSKEYDOWN && msg.wParam == 'I' && down(VK_SHIFT) &&
+            down(VK_MENU) && !down(VK_CONTROL)) {
+            if (!composing && !(msg.lParam & (1L << 30)))
+                addLineCursors();
+            continue;
+        }
         // Ctrl+M would otherwise translate to a stray carriage return.
         if (msg.hwnd == edit && msg.message == WM_KEYDOWN && !composing && down(VK_CONTROL) &&
             down(VK_SHIFT) && !down(VK_MENU)) {

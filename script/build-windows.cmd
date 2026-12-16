@@ -9,5 +9,5 @@ pushd windows
 rc /nologo /fo ..\.build\quill.res quill.rc
 if errorlevel 1 exit /b 1
 popd
-cl /nologo /std:c17 /utf-8 /O2 /MT /W4 windows\main.c windows\highlight.c syntax\syntax.c syntax\json.c .build\quill.res /Fo.build\ /Fe:dist\QuillDock-%ARCH%.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:NO user32.lib gdi32.lib shell32.lib advapi32.lib dwmapi.lib
+cl /nologo /std:c17 /utf-8 /O2 /MT /W4 windows\main.c windows\highlight.c syntax\syntax.c syntax\json.c syntax\edit.c .build\quill.res /Fo.build\ /Fe:dist\QuillDock-%ARCH%.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:NO user32.lib gdi32.lib shell32.lib advapi32.lib dwmapi.lib
 exit /b %errorlevel%
