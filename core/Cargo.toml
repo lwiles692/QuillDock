@@ -1,0 +1,48 @@
+[package]
+name = "quill-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["treesitter"]
+treesitter = [
+    "dep:tree-sitter",
+    "dep:streaming-iterator",
+    "dep:tree-sitter-typescript",
+    "dep:tree-sitter-python",
+    "dep:tree-sitter-go",
+    "dep:tree-sitter-rust",
+    "dep:tree-sitter-swift",
+    "dep:tree-sitter-cpp",
+    "dep:tree-sitter-java",
+    "dep:tree-sitter-bash",
+    "dep:tree-sitter-json",
+    "dep:tree-sitter-yaml",
+    "dep:tree-sitter-html",
+    "dep:tree-sitter-css",
+]
+
+[dependencies]
+ropey.workspace = true
+unicode-segmentation.workspace = true
+streaming-iterator = { workspace = true, optional = true }
+regex.workspace = true
+crc32fast.workspace = true
+
+tree-sitter = { workspace = true, optional = true }
+tree-sitter-typescript = { workspace = true, optional = true }
+tree-sitter-python = { workspace = true, optional = true }
+tree-sitter-go = { workspace = true, optional = true }
+tree-sitter-rust = { workspace = true, optional = true }
+tree-sitter-swift = { workspace = true, optional = true }
+tree-sitter-cpp = { workspace = true, optional = true }
+tree-sitter-java = { workspace = true, optional = true }
+tree-sitter-bash = { workspace = true, optional = true }
+tree-sitter-json = { workspace = true, optional = true }
+tree-sitter-yaml = { workspace = true, optional = true }
+tree-sitter-html = { workspace = true, optional = true }
+tree-sitter-css = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true

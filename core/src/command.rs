@@ -1,0 +1,82 @@
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Newline = 1,
+    Backspace = 2,
+    DeleteForward = 3,
+    DeleteWordBackward = 4,
+    DeleteWordForward = 5,
+    DeleteToLineEnd = 6,
+    Indent = 7,
+    Outdent = 8,
+
+    MoveLeft = 20,
+    MoveRight = 21,
+    MoveLeftExtend = 22,
+    MoveRightExtend = 23,
+    MoveWordLeft = 24,
+    MoveWordRight = 25,
+    MoveWordLeftExtend = 26,
+    MoveWordRightExtend = 27,
+    MoveLineHome = 28,
+    MoveLineEnd = 29,
+    MoveLineHomeExtend = 30,
+    MoveLineEndExtend = 31,
+    MoveDocStart = 32,
+    MoveDocEnd = 33,
+    MoveDocStartExtend = 34,
+    MoveDocEndExtend = 35,
+
+    SelectAll = 40,
+    CollapseCursors = 41,
+    AddLineCursors = 42,
+    AddNextOccurrence = 43,
+
+    Undo = 50,
+    Redo = 51,
+
+    ZoomIn = 60,
+    ZoomOut = 61,
+    ZoomReset = 62,
+}
+
+impl Command {
+    pub fn from_u32(v: u32) -> Option<Self> {
+        Some(match v {
+            1 => Self::Newline,
+            2 => Self::Backspace,
+            3 => Self::DeleteForward,
+            4 => Self::DeleteWordBackward,
+            5 => Self::DeleteWordForward,
+            6 => Self::DeleteToLineEnd,
+            7 => Self::Indent,
+            8 => Self::Outdent,
+            20 => Self::MoveLeft,
+            21 => Self::MoveRight,
+            22 => Self::MoveLeftExtend,
+            23 => Self::MoveRightExtend,
+            24 => Self::MoveWordLeft,
+            25 => Self::MoveWordRight,
+            26 => Self::MoveWordLeftExtend,
+            27 => Self::MoveWordRightExtend,
+            28 => Self::MoveLineHome,
+            29 => Self::MoveLineEnd,
+            30 => Self::MoveLineHomeExtend,
+            31 => Self::MoveLineEndExtend,
+            32 => Self::MoveDocStart,
+            33 => Self::MoveDocEnd,
+            34 => Self::MoveDocStartExtend,
+            35 => Self::MoveDocEndExtend,
+            40 => Self::SelectAll,
+            41 => Self::CollapseCursors,
+            42 => Self::AddLineCursors,
+            43 => Self::AddNextOccurrence,
+            50 => Self::Undo,
+            51 => Self::Redo,
+            60 => Self::ZoomIn,
+            61 => Self::ZoomOut,
+            62 => Self::ZoomReset,
+            _ => return None,
+        })
+    }
+}

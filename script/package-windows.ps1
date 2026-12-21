@@ -9,16 +9,17 @@ $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Set-Location $RepoRoot
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
-    $rcContent = Get-Content -Raw (Join-Path $RepoRoot "windows\quill.rc")
-    if ($rcContent -match 'VALUE\s+"ProductVersion",\s*"([^"]+)"') {
-        $Version = $Matches[1]
-    } else {
-        throw "Failed to read ProductVersion from windows\quill.rc"
-    }
+    $Version = (Get-Content -Raw (Join-Path $RepoRoot "VERSION")).Trim()
 }
 $Version = $Version.TrimStart("v")
 
+$Triple = if ($Arch -eq "arm64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
+$BuiltExe = Join-Path $RepoRoot "target\$Triple\release\QuillDock.exe"
 $SourceExe = Join-Path $RepoRoot "dist\QuillDock-$Arch.exe"
+if (Test-Path $BuiltExe) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $RepoRoot "dist") | Out-Null
+    Copy-Item $BuiltExe $SourceExe -Force
+}
 if (-not (Test-Path $SourceExe)) {
     throw "Missing built binary: $SourceExe"
 }
@@ -36,7 +37,7 @@ if (-not $iscc) {
     throw "Inno Setup compiler (ISCC.exe) not found."
 }
 
-& $iscc "/DAppVersion=$Version" "/DAppArch=$Arch" "windows\installer.iss"
+& $iscc "/DAppVersion=$Version" "/DAppArch=$Arch" "windows\resources\installer.iss"
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }

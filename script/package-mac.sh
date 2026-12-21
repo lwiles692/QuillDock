@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 
 VERSION="${1:-}"
 if [[ -z "$VERSION" ]]; then
-    VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' mac/Info.plist)"
+    VERSION="$(tr -d '[:space:]' < VERSION)"
 fi
 VERSION="${VERSION#v}"
 

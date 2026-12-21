@@ -16,15 +16,26 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  check-syntax:
-    name: Check syntax module
+  core-tests:
+    name: Core tests & lint
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Run syntax checks
-        run: ./script/check-syntax.sh
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Test quill-core and quill-ffi
+        run: cargo test -p quill-core -p quill-ffi
+
+      - name: Clippy check
+        run: cargo clippy -p quill-core -p quill-ffi -- -D warnings
+
+      - name: Verify C ABI header
+        run: clang -std=c17 -Wall -Wextra -Werror -fsyntax-only ffi/include/quill.h
 
   macos:
     name: macOS (Apple Silicon)
@@ -33,6 +44,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
       - name: Resolve version
         id: version
         shell: bash
@@ -40,12 +56,38 @@ jobs:
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
             echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' mac/Info.plist)"
-            echo "value=${ver}" >> "$GITHUB_OUTPUT"
+            echo "value=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build Apple Silicon app
         run: ./script/build_and_run.sh --build
+
+      - name: Run macOS E2E checks
+        run: ./script/build_and_run.sh --test
+
+      - name: Optional Developer ID sign
+        env:
+          MACOS_CERT_BASE64: ${{ secrets.MACOS_CERT_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          if [[ -z "${MACOS_CERT_BASE64:-}" || -z "${MACOS_SIGN_IDENTITY:-}" ]]; then
+            echo "No signing certificate configured; keeping ad-hoc signature."
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/quill-sign.keychain-db"
+          CERT="$RUNNER_TEMP/quill-cert.p12"
+          KEYCHAIN_PASS="$(uuidgen)"
+          echo "$MACOS_CERT_BASE64" | base64 --decode > "$CERT"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security import "$CERT" -k "$KEYCHAIN" -P "${MACOS_CERT_PASSWORD:-}" -T /usr/bin/codesign
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN"
+          codesign --force --options runtime --sign "$MACOS_SIGN_IDENTITY" --deep dist/QuillDock.app
+          codesign --verify --strict dist/QuillDock.app
+          rm -f "$CERT" "$KEYCHAIN"
 
       - name: Package DMG installer
         run: ./script/package-mac.sh "${{ steps.version.outputs.value }}"
@@ -65,12 +107,18 @@ jobs:
       matrix:
         include:
           - arch: x64
-            msvc_arch: x64
+            target: x86_64-pc-windows-msvc
           - arch: arm64
-            msvc_arch: amd64_arm64
+            target: aarch64-pc-windows-msvc
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
 
       - name: Resolve version
         id: version
@@ -79,29 +127,20 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq "tag") {
             $ver = $env:GITHUB_REF_NAME -replace '^v', ''
           } else {
-            $rc = Get-Content -Raw windows\quill.rc
-            if ($rc -match 'VALUE\s+"ProductVersion",\s*"([^"]+)"') {
-              $ver = $Matches[1]
-            } else {
-              throw "Failed to read ProductVersion from windows\quill.rc"
-            }
+            $ver = (Get-Content -Raw VERSION).Trim()
           }
           "value=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Build Windows binary (${{ matrix.msvc_arch }})
-        shell: cmd
-        run: |
-          "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > "%RUNNER_TEMP%\vs_root.txt"
-          if errorlevel 1 exit /b 1
-          set "VS_ROOT="
-          set /p VS_ROOT=<"%RUNNER_TEMP%\vs_root.txt"
-          if not defined VS_ROOT (
-            echo Visual Studio installation not found.
-            exit /b 1
-          )
-          call "%VS_ROOT%\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.msvc_arch }}
-          if errorlevel 1 exit /b 1
-          call script\build-windows.cmd
+      - name: Test quill-core on Windows x64
+        if: matrix.arch == 'x64'
+        run: cargo test -p quill-core --target ${{ matrix.target }}
+
+      - name: Clippy check on Windows x64
+        if: matrix.arch == 'x64'
+        run: cargo clippy -p quill-windows --target ${{ matrix.target }} -- -D warnings
+
+      - name: Build Windows binary (${{ matrix.target }})
+        run: cargo build --release -p quill-windows --target ${{ matrix.target }}
 
       - name: Package Windows installer
         shell: pwsh
@@ -118,7 +157,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [check-syntax, macos, windows]
+    needs: [core-tests, macos, windows]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:

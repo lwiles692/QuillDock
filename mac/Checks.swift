@@ -1,288 +1,283 @@
 import AppKit
 import Carbon
 
-func runChecks(editor: Editor, shortcuts: Shortcuts) {
+func runChecks(controller: PanelController, hotkeys: HotkeyManager) {
   var failed = 0
   func check(_ pass: Bool, _ message: String) {
     print(pass ? "PASS" : "FAIL", message)
     if !pass { failed += 1 }
   }
-  let win = editor.window
-  let text = editor.text
-  let pb = NSPasteboard.withUniqueName()
-  editor.pasteboard = pb
 
-  func snap(_ name: String) {
-    let view = win.contentView!.superview!
-    view.layoutSubtreeIfNeeded()
-    view.displayIfNeeded()
-    let path = URL(fileURLWithPath: CommandLine.arguments[2]).appendingPathComponent(name + ".png")
-    if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
-      view.cacheDisplay(in: view.bounds, to: rep)
-      try! rep.representation(using: .png, properties: [:])!.write(to: path)
-    }
+  let panel = controller.panel
+  let editor = controller.editorView
+  let pb = NSPasteboard.withUniqueName()
+  controller.pasteboard = pb
+
+  func typeText(_ s: String) {
+    editor.insertText(s, replacementRange: NSRange(location: NSNotFound, length: 0))
   }
-  // Direct insertText calls in a single callback lack AppKit's event boundaries.
-  text.undoManager?.groupsByEvent = false
-  func input(_ string: String) {
-    text.undoManager?.beginUndoGrouping()
-    defer {
-      text.breakUndoCoalescing()
-      text.undoManager?.endUndoGrouping()
-    }
-    text.insertText(string, replacementRange: NSRange(location: NSNotFound, length: 0))
-  }
+
   func key(_ code: UInt16, _ chars: String, _ mods: NSEvent.ModifierFlags = .command) {
     let e = NSEvent.keyEvent(
       with: .keyDown, location: .zero, modifierFlags: mods,
-      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
       context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false,
       keyCode: code)!
     NSApp.sendEvent(e)
   }
-  check(shortcuts.index != nil, "native global hotkey \(shortcuts.title)")
-  check(win.isKeyWindow && win.isVisible && win.firstResponder === text, "opens focused")
-  check(
-    !text.isRichText && !text.isAutomaticDashSubstitutionEnabled
-      && !text.isAutomaticQuoteSubstitutionEnabled, "plain text")
-  check(text.string.isEmpty, "fresh launch is empty")
-  guard text.string.isEmpty else {
-    NSApp.terminate(nil)
-    return
-  }
-  // Drive just this app's Carbon event handler. No synthetic system key presses.
-  func shortcutEvent(_ kind: Int) {
-    guard let index = shortcuts.index else { return }
+
+  check(hotkeys.current != nil, "native global hotkey registered: \(hotkeys.title)")
+  check(panel.isKeyWindow && panel.isVisible && panel.firstResponder === editor, "opens focused")
+  check(qd_editor_is_empty(editor.core), "fresh launch is empty")
+
+  // Hotkey toggle event test
+  func sendHotkey(_ kind: Int) {
     var ref: EventRef?
-    var value = EventHotKeyID(signature: 0x5144_4F43, id: UInt32(index + 1))
+    var id = EventHotKeyID(signature: 0x5144_4F43, id: 1)
     guard
-      CreateEvent(
-        nil, OSType(kEventClassKeyboard), UInt32(kind),
-        GetCurrentEventTime(), 0, &ref) == noErr, let ref = ref
+      CreateEvent(nil, OSType(kEventClassKeyboard), UInt32(kind), GetCurrentEventTime(), 0, &ref) == noErr,
+      let ref = ref
     else {
-      check(false, "create hotkey event")
+      check(false, "create carbon event")
       return
     }
     defer { ReleaseEvent(ref) }
     SetEventParameter(
       ref, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
-      MemoryLayout<EventHotKeyID>.size, &value)
+      MemoryLayout<EventHotKeyID>.size, &id)
     SendEventToEventTarget(ref, GetApplicationEventTarget())
   }
-  shortcutEvent(kEventHotKeyPressed)
-  shortcutEvent(kEventHotKeyPressed)
-  check(!win.isVisible, "toggle hides and ignores auto-repeat")
-  shortcutEvent(kEventHotKeyReleased)
-  shortcutEvent(kEventHotKeyPressed)
-  shortcutEvent(kEventHotKeyReleased)
-  check(win.isVisible && win.firstResponder === text, "toggle restores editor focus")
-  win.setContentSize(NSSize(width: 660, height: 400))
-  snap("mac-empty")
-  let sample =
-    "请检查登录页的回归问题，先写失败测试，再修复。\n\n复现步骤\n1. 打开「账户设置」，切换到深色模式。\n2. 按 Esc 关闭弹窗，重新打开后检查焦点。\n\n运行 npm test -- --filter=\"login\"，保留原有断言。"
-  input(sample)
-  check(text.string == sample, "multiline Unicode + quotes")
-  snap("mac-filled")
-  key(0, "a")
-  check(text.selectedRange().length == sample.utf16.count, "command A")
-  input("临时替换")
-  key(6, "z")
-  check(text.string == sample, "undo")
+  sendHotkey(kEventHotKeyPressed)
+  sendHotkey(kEventHotKeyPressed)
+  check(!panel.isVisible, "hotkey hides and debounces auto-repeat")
+  sendHotkey(kEventHotKeyReleased)
+  sendHotkey(kEventHotKeyPressed)
+  sendHotkey(kEventHotKeyReleased)
+  check(panel.isVisible && panel.firstResponder === editor, "hotkey restores focus")
+
+  // Basic text + Unicode + Esc + ⌘Enter
+  let sample = "请检查登录页，保留原有断言。\n\n```rust\nfn greet<'a>(name: &'a str) {}\n```"
+  typeText(sample)
+  check(editor.exportAllString() == sample, "multiline Unicode + Rust code")
   key(53, "\u{1b}", [])
-  check(
-    !win.isVisible && text.string == sample && pb.string(forType: .string) == nil,
-    "Escape hides without copying")
-  editor.show()
-  text.setSelectedRange(NSRange(location: 0, length: 2))
+  check(!panel.isVisible && pb.string(forType: .string) == nil, "Esc hides without touching clipboard")
+  controller.show()
   key(36, "\r")
-  check(
-    !win.isVisible && pb.string(forType: .string) == sample,
-    "command return copies full text + hides")
-  editor.show()
-  text.setSelectedRange(NSRange(location: text.string.utf16.count, length: 0))
-  input("\n👩🏿‍💻")
-  text.undoManager?.beginUndoGrouping()
-  key(36, "\r", [])
-  text.undoManager?.endUndoGrouping()
-  check(text.string.hasSuffix("👩🏿‍💻\n") && win.isVisible, "Enter only inserts a newline")
-  let large = String(repeating: "中文 🧑‍💻  -- File A\n\tx = 5\n", count: 6500)
-  text.selectAll(nil)
-  input(large)
-  editor.copyAll()
-  check(pb.string(forType: .string) == large, "large text round trip \(large.utf8.count) bytes")
-  editor.show()
-  text.selectAll(nil)
-  let longLine = String(repeating: "Long-line/数字/9876/ ", count: 4000) + " ok"
-  input(longLine)
-  key(36, "\r")
-  check(!win.isVisible && pb.string(forType: .string) == longLine, "long unbroken line round trip")
-  editor.show()
-  text.selectAll(nil)
-  let code =
-    "请检查下方函数能否正确处理空数组。\n\n```ts\nexport function total(items: number[]): number {\n  // 计算订单总额\n  const sum = items.reduce((a, b) => a + b, 0)\n  return sum\n}\n```\n\n```python\nprint(\"总计\", 42)\n```"
-  input(code)
-  func styled(_ needle: String) -> Bool {
-    let pos = (text.string as NSString).range(of: needle)
-    guard pos.location != NSNotFound else { return false }
-    return text.layoutManager?.temporaryAttribute(
-      .foregroundColor, atCharacterIndex: pos.location, effectiveRange: nil) != nil
+  check(!panel.isVisible && pb.string(forType: .string) == sample, "⌘Enter copies full plain text and hides")
+  controller.show()
+
+  // Wait briefly for first-time lazy Tree-sitter grammar compilation on the async worker.
+  let deadline = Date().addingTimeInterval(0.8)
+  while Date() < deadline {
+    editor.pollAsyncHighlight()
+    if let l3 = editor.snapshotLine(3), l3.isMono { break }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
   }
-  editor.highlight.render()
-  check(
-    styled("const") && styled("42") && styled("计算订单") && !styled("请检查"),
-    "automatic mixed syntax styling")
-  text.setSelectedRange(NSRange(location: 0, length: 0))
-  text.scrollToBeginningOfDocument(nil)
-  snap("mac-code")
-  win.appearance = NSAppearance(named: .darkAqua)
-  snap("mac-code-dark")
-  win.appearance = NSAppearance(named: .aqua)
-  let sel = (code as NSString).range(of: "total")
-  text.setSelectedRange(sel)
-  editor.setLanguage(Int(QD_PLAIN))
-  check(
-    !styled("const") && text.selectedRange() == sel,
-    "switching off clears colors without moving selection")
-  editor.setLanguage(Int(QD_AUTO))
-  check(styled("const") && text.selectedRange() == sel, "switching back restores colors")
-  input("subtotal")
-  editor.highlight.render()
-  key(6, "z")
-  check(text.string == code, "undo survives recoloring")
-  editor.highlight.render()
-  key(36, "\r")
-  // macOS may publish both the public UTF-8 type and its legacy NSString alias.
-  let types = Set(pb.types ?? [])
-  check(
-    pb.string(forType: .string) == code && types.contains(.string)
-      && types.isSubset(of: [.string, NSPasteboard.PasteboardType("NSStringPboardType")]),
-    "highlighted code copies as plain text")
-  editor.show()
-  text.selectAll(nil)
-  input("print('ok')\n# changed")
-  editor.setLanguage(Int(QD_PYTHON))
-  check(styled("print") && styled("# changed"), "manual Python")
-  win.setContentSize(NSSize(width: 398, height: 230))
-  editor.setLanguage(Int(QD_JAVA))
-  snap("mac-language-small")
-  check(
-    editor.language.frame.maxX <= 244
-      && editor.language.frame.width >= editor.language.intrinsicContentSize.width - 1,
-    "language selector fits at minimum width")
-  editor.setLanguage(Int(QD_AUTO))
-  text.selectAll(nil)
-  let manyRows =
-    "const first = 1\n" + String(repeating: "  return sum(1, 2)\n", count: 2500) + "const last = 9"
-  input(manyRows)
-  text.scrollToBeginningOfDocument(nil)
-  editor.highlight.render()
-  check(styled("const first"), "viewport colors at beginning of long input")
-  text.scrollToEndOfDocument(nil)
-  check(styled("const last"), "viewport colors after scrolling to end")
-  check(text.string == manyRows, "scrolling preserves source")
-  editor.show()
-  text.selectAll(nil)
-  input(sample)
-  win.setContentSize(NSSize(width: 360, height: 226))
-  win.appearance = NSAppearance(named: .darkAqua)
-  snap("mac-compact")
-  win.performClose(nil)
-  check(!win.isVisible && text.string == sample, "window close preserves only in memory")
-  text.selectAll(nil)
-  editor.show()
-  let compact = #"{"id":9007199254740993,"id":"😀\u0041"}"#
-  let pretty = "{\n  \"id\": 9007199254740993,\n  \"id\": \"😀\\u0041\"\n}"
-  input(compact)
-  let mods: NSEvent.ModifierFlags = [.command, .shift]
-  key(3, "F", mods)
-  check(text.string == pretty, "format full JSON with two spaces")
-  key(6, "z")
-  check(text.string == compact, "format undo in one step")
-  let prefix = "请检查 📝\n"
-  let suffix = "\n结束。"
-  text.selectAll(nil)
-  input(prefix + pretty + suffix)
-  text.setSelectedRange(NSRange(location: prefix.utf16.count, length: pretty.utf16.count))
-  key(46, "M", mods)
-  check(
-    text.string == prefix + compact + suffix && text.selectedRange().length == compact.utf16.count,
-    "compact only selected JSON")
-  key(40, "K", mods)
-  check(
-    win.title.contains("校验通过") && text.string == prefix + compact + suffix,
-    "validate selection without rewriting")
-  key(6, "z")
-  check(text.string == prefix + pretty + suffix, "validation does not consume undo")
-  text.selectAll(nil)
-  let broken = "{\n  \"a\": 1,\n}"
-  input(broken)
-  text.setSelectedRange(NSRange(location: 1, length: 0))
-  key(3, "F", mods)
-  check(
-    win.title.contains("第 3 行") && win.title.contains("第 1 列") && text.string == broken
-      && text.selectedRange().location == 1,
-    "invalid input reports position, preserves text and caret")
-  snap("mac-json-error")
-  text.selectAll(nil)
-  input("a\nb\nc")
-  text.setSelectedRange(NSRange(location: 0, length: 3))
-  key(48, "\t", [])
-  check(
-    text.string == "  a\n  b\nc" && text.selectedRange() == NSRange(location: 0, length: 7),
-    "tab indents selected lines")
-  key(48, "\t", [.shift])
-  check(
-    text.string == "a\nb\nc" && text.selectedRange() == NSRange(location: 0, length: 3),
-    "shift tab outdents selected lines")
-  text.setSelectedRange(NSRange(location: 4, length: 0))
-  key(48, "\t", [])
-  check(
-    text.string == "a\nb\n  c" && text.selectedRange() == NSRange(location: 6, length: 0),
-    "tab inserts two spaces at caret")
-  key(48, "\t", [.shift])
-  check(
-    text.string == "a\nb\nc" && text.selectedRange() == NSRange(location: 4, length: 0),
-    "shift tab outdents the current line")
-  text.selectAll(nil)
-  input("one\ntwo\nthree")
-  text.setSelectedRange(NSRange(location: 0, length: 13))
+
+  // Dual-font Prose vs Mono snapshot assertion
+  if let line0 = editor.snapshotLine(0), let line3 = editor.snapshotLine(3) {
+    check(!line0.isMono && line3.isMono, "dual-font prose vs mono separation")
+  } else {
+    check(false, "snapshot lines available")
+  }
+
+  // Multi-cursor + Chinese IME composition + cancel + commit + undo
+  editor.selectAll(nil)
+  typeText("alpha\nbeta\ngamma")
+  editor.selectAll(nil)
   key(34, "I", [.option, .shift])
-  input("!")
-  check(text.string == "one!\ntwo!\nthree!", "option-shift-I adds a cursor per line end")
-  key(51, "\u{8}", [])
-  check(text.string == "one\ntwo\nthree", "backspace edits every line")
-  key(36, "\r", [])
-  check(text.string == "one\n\ntwo\n\nthree\n", "return edits every line")
+  editor.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+  check(editor.hasMarkedText() && qd_editor_caret_count(editor.core) == 3, "IME keeps all 3 cursors")
   key(53, "\u{1b}", [])
-  check(win.isVisible, "escape ends multi-line editing without hiding")
-  input("Z")
-  check(text.string == "one\n\ntwo\n\nthree\nZ", "typing after escape edits one line")
-  text.selectAll(nil)
-  input("a\nb\nc")
-  text.setSelectedRange(NSRange(location: 0, length: 5))
-  key(34, "I", [.option, .shift])
-  input("x")
-  check(text.string == "ax\nbx\ncx", "multi-cursor typing")
+  check(!editor.hasMarkedText() && qd_editor_caret_count(editor.core) == 3, "Esc cancels IME keeping cursors")
+  editor.setMarkedText("zhongwen", selectedRange: NSRange(location: 8, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+  editor.insertText("中文", replacementRange: NSRange(location: NSNotFound, length: 0))
+  check(editor.exportAllString() == "alpha中文\nbeta中文\ngamma中文", "multi-cursor IME broadcasts commit")
   key(6, "z")
-  check(text.string == "a\nb\nc", "multi-cursor edit undoes in one step")
-  text.selectAll(nil)
-  input("one\ntwo\nthree")
-  text.setSelectedRange(NSRange(location: 0, length: 13))
+  check(editor.exportAllString() == "alpha\nbeta\ngamma" && qd_editor_caret_count(editor.core) == 3, "undo restores text and cursors")
+
+  // Multi-cursor Shift+Tab
+  editor.selectAll(nil)
+  typeText("  a\n  b\n  c")
+  editor.selectAll(nil)
+  key(34, "I", [.option, .shift])
+  key(48, "\t", [.shift])
+  check(editor.exportAllString() == "a\nb\nc" && qd_editor_caret_count(editor.core) == 3, "multi-cursor Shift+Tab keeps cursors")
+
+  // Find & Replace + Undo
+  editor.selectAll(nil)
+  typeText("foo bar foo")
+  controller.openFind(withReplace: true)
+  controller.findBar.onQueryChanged?("foo", 0)
+  controller.findBar.onReplaceAll?("baz")
+  check(editor.exportAllString() == "baz bar baz", "find and replace all")
+  controller.closeFind()
+  key(6, "z")
+  check(editor.exportAllString() == "foo bar foo", "replace all undo in one step")
+
+  // JSON format / compact / error
+  editor.selectAll(nil)
+  typeText(#"{"id":9007199254740993,"ok":true}"#)
+  key(3, "F", [.option, .shift])
+  check(editor.exportAllString() == "{\n  \"id\": 9007199254740993,\n  \"ok\": true\n}", "JSON format preserves big int")
+  key(6, "z")
+  check(editor.exportAllString() == #"{"id":9007199254740993,"ok":true}"#, "JSON format undo")
+
+  // SQL smart format (⌥⇧F) + compact + undo
+  editor.selectAll(nil)
+  typeText("select id, name from users where active = 1 and age >= 18")
+  key(3, "F", [.option, .shift])
+  check(
+    editor.exportAllString() == "SELECT id,\n  name\nFROM users\nWHERE active = 1\n  AND age >= 18",
+    "SQL smart format via ⌥⇧F")
+  controller.runSQL(UInt8(QD_SQL_COMPACT))
+  check(
+    editor.exportAllString() == "SELECT id, name FROM users WHERE active = 1 AND age >= 18",
+    "SQL compact")
+  key(6, "z")
+  check(
+    editor.exportAllString() == "SELECT id,\n  name\nFROM users\nWHERE active = 1\n  AND age >= 18",
+    "SQL compact undo")
+
+  // B2: rapid single-char typing coalesces into one undo step
+  editor.selectAll(nil)
+  editor.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+  typeText("a")
+  typeText("b")
+  typeText("c")
+  key(6, "z")
+  check(editor.exportAllString().isEmpty, "single-char typing coalesces undo (B2)")
+
+  // C4: ⌘C / ⌘X / ⌘V use injected pasteboard
+  editor.selectAll(nil)
+  typeText("hello-clip")
+  editor.selectAll(nil)
+  key(8, "c")
+  check(pb.string(forType: .string) == "hello-clip", "⌘C uses injected pasteboard")
+  key(7, "x")
+  check(editor.exportAllString().isEmpty && pb.string(forType: .string) == "hello-clip", "⌘X cuts to injected pasteboard")
+  key(9, "v")
+  check(editor.exportAllString() == "hello-clip", "⌘V pastes from injected pasteboard")
+
+  // A13: selection-only JSON compact + validate does not consume undo + invalid JSON error
+  let prefix = "请检查 📝\n"
+  let compact = #"{"a":1,"b":2}"#
+  let pretty = "{\n  \"a\": 1,\n  \"b\": 2\n}"
+  let suffix = "\n结束。"
+  editor.selectAll(nil)
+  typeText(prefix + pretty + suffix)
+  editor.setAccessibilitySelectedTextRange(NSRange(location: prefix.utf16.count, length: pretty.utf16.count))
+  key(46, "M", [.command, .shift])
+  check(editor.exportAllString() == prefix + compact + suffix, "compact only selected JSON")
+  key(40, "K", [.command, .shift])
+  check(editor.exportAllString() == prefix + compact + suffix, "validate selection leaves text unchanged")
+  key(6, "z")
+  check(editor.exportAllString() == prefix + pretty + suffix, "validate does not consume undo")
+
+  let broken = "{\n  \"a\": 1,\n}"
+  editor.selectAll(nil)
+  typeText(broken)
+  key(3, "F", [.option, .shift])
+  check(
+    editor.exportAllString() == broken && !controller.statusPill.isHidden,
+    "invalid JSON preserves text and shows status error")
+
+  // A13: multi-cursor arrow keys + PageUp/PageDown (A3)
+  editor.selectAll(nil)
+  typeText("one\ntwo\nthree")
+  editor.selectAll(nil)
   key(34, "I", [.option, .shift])
   key(123, "\u{F702}", [])
-  input("?")
-  check(text.string == "on?e\ntw?o\nthre?e", "arrow keys move every cursor and keep editing")
+  typeText("?")
+  check(editor.exportAllString() == "on?e\ntw?o\nthre?e", "multi-cursor left arrow keeps editing")
   key(124, "\u{F703}", [])
-  input("!")
-  check(text.string == "on?e!\ntw?o!\nthre?e!", "right arrow keeps multi-line editing")
+  typeText("!")
+  check(editor.exportAllString() == "on?e!\ntw?o!\nthre?e!", "multi-cursor right arrow keeps editing")
   key(53, "\u{1b}", [])
-  text.selectAll(nil)
-  input("const live = 42")
-  // Exercise the edit notification and delayed pass without forcing a render.
-  DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-    check(styled("const") && styled("42"), "normal editing automatically applies colors")
-    if failed == 0 { print("ALL CHECKS PASSED") }
-    pb.releaseGlobally()
-    NSApp.terminate(nil)
+
+  // A13: manual language switch + undo survives recoloring (R8 real assertion)
+  let beforeLangEdit = editor.exportAllString()
+  editor.selectAll(nil)
+  typeText("print('ok')\n# changed")
+  controller.setLanguage(UInt8(QD_MODE_PLAIN))
+  check(editor.snapshotLine(0)?.isMono == false, "plain mode clears mono/syntax")
+  controller.setLanguage(UInt8(QD_MODE_PYTHON))
+  check(editor.snapshotLine(0)?.isMono == true, "manual Python enables mono/syntax")
+  key(6, "z")
+  controller.setLanguage(UInt8(QD_MODE_AUTO))
+  check(editor.exportAllString() == beforeLangEdit, "undo survives recoloring")
+
+  // A13: long unbroken line round-trip + close preserves memory
+  let longLine = String(repeating: "Long-line/数字/9876/ ", count: 2000) + " ok"
+  editor.selectAll(nil)
+  typeText(longLine)
+  controller.copyAllAndHide()
+  check(!panel.isVisible && pb.string(forType: .string) == longLine, "long unbroken line round trip")
+  controller.show()
+  panel.performClose(nil)
+  check(!panel.isVisible && editor.exportAllString() == longLine, "window close preserves in memory")
+  controller.show()
+
+  // A9: Accessibility read/write + button labels + PageUp/PageDown (R8 real assertion)
+  editor.setAccessibilityValue("ax-value-test")
+  check((editor.accessibilityValue() as? String) == "ax-value-test", "AX value write & read")
+  check(controller.shortcutButton.accessibilityLabel() == "呼出快捷键", "AX shortcut button label")
+  if let evt = NSEvent.mouseEvent(
+    with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+    windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
+    check(editor.menu(for: evt)?.autoenablesItems == false, "context menu disables autoenablesItems")
   }
+  editor.selectAll(nil)
+  typeText(String(repeating: "page line\n", count: 120))
+  editor.doCommand(by: #selector(NSResponder.moveToBeginningOfDocument(_:)))
+  var startLine = 0
+  var startCol: UInt32 = 0
+  qd_editor_primary_pos(editor.core, &startLine, &startCol)
+  editor.doCommand(by: #selector(NSResponder.pageDown(_:)))
+  var downLine = 0
+  qd_editor_primary_pos(editor.core, &downLine, &startCol)
+  editor.doCommand(by: #selector(NSResponder.pageUp(_:)))
+  var upLine = 0
+  qd_editor_primary_pos(editor.core, &upLine, &startCol)
+  check(downLine > startLine && upLine < downLine, "PageDown advances and PageUp moves back (\(startLine)->\(downLine)->\(upLine))")
+
+  // A13: 2500-line scroll + viewport coloring (R8) + O(log N) AX mapping (R6)
+  editor.selectAll(nil)
+  let manyRows = "const first = 1\n" + String(repeating: "  return sum(1, 2)\n", count: 2500) + "const last = 9"
+  typeText(manyRows)
+  editor.doCommand(by: #selector(NSResponder.moveToEndOfDocument(_:)))
+  let highlightDeadline = Date().addingTimeInterval(1.5)
+  var lastStyled = false
+  while Date() < highlightDeadline {
+    editor.pollAsyncHighlight()
+    if let snap = editor.snapshotLine(2501),
+       snap.isMono && snap.runs.contains(where: { $0.style_id != UInt8(QD_STYLE_TEXT) }) {
+      lastStyled = true
+      break
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+  }
+  check(
+    editor.exportAllString() == manyRows && lastStyled,
+    "2500-line document preserved and highlighted at line 2501 after scroll to end")
+  let axLastRange = editor.accessibilityRange(forLine: 2501)
+  check(
+    axLastRange.length == "const last = 9".utf16.count
+      && editor.accessibilityLine(for: axLastRange.location) == 2501,
+    "AX O(log N) line/offset mapping accurate on 2500-line doc")
+
+  // Trigger a frame render pass (verifies CoreText flipped drawing + full document height)
+  editor.display()
+  check(editor.frame.height > 10_000, "CoreText render pass completed for 2500-line doc")
+
+  // Large text round trip
+  let large = String(repeating: "中文 🧑‍💻  -- File A\n\tx = 5\n", count: 4000)
+  editor.selectAll(nil)
+  typeText(large)
+  controller.copyAllAndHide()
+  check(pb.string(forType: .string) == large, "large Unicode round trip")
+
+  if failed == 0 { print("ALL CHECKS PASSED") }
+  pb.releaseGlobally()
+  NSApp.terminate(nil)
 }

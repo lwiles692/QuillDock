@@ -1,0 +1,12 @@
+[package]
+name = "quill-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "quill_ffi"
+crate-type = ["staticlib"]
+
+[dependencies]
+quill-core = { workspace = true, features = ["treesitter"] }
