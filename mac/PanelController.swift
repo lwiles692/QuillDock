@@ -13,8 +13,14 @@ final class PanelController: NSObject, NSWindowDelegate {
   let copyButton = NSButton(title: "复制并收起  ⌘↩", target: nil, action: nil)
   let statusPill = NSButton(title: "", target: nil, action: nil)
   private let scrollView = NSScrollView()
+  private enum StatusKind {
+    case info
+    case jsonError
+    case updateAvailable
+  }
   private var statusFadeTimer: Timer?
-  private var lastStatusIsError = false
+  private var statusKind: StatusKind = .info
+  var onOpenUpdate: (() -> Void)?
   var pasteboard: NSPasteboard = .general {
     didSet { editorView.pasteboard = pasteboard }
   }
@@ -329,7 +335,7 @@ final class PanelController: NSObject, NSWindowDelegate {
 
   func showStatus(_ message: String, isError: Bool, autoHide: Bool) {
     statusFadeTimer?.invalidate()
-    lastStatusIsError = isError
+    statusKind = isError ? .jsonError : .info
     statusPill.attributedTitle = NSAttributedString(
       string: message,
       attributes: [
@@ -345,11 +351,41 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
   }
 
+  func showUpdateHint(version: String) {
+    // Do not clobber an active JSON error pill.
+    if !statusPill.isHidden && statusKind == .jsonError {
+      return
+    }
+    statusFadeTimer?.invalidate()
+    statusKind = .updateAvailable
+    statusPill.attributedTitle = NSAttributedString(
+      string: "发现新版本 v\(version)",
+      attributes: [
+        .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+        .foregroundColor: NSColor.controlAccentColor,
+      ])
+    statusPill.toolTip = "点击查看更新详情"
+    statusPill.isHidden = false
+  }
+
+  func clearUpdateHint() {
+    if statusKind == .updateAvailable {
+      statusFadeTimer?.invalidate()
+      statusKind = .info
+      statusPill.isHidden = true
+    }
+  }
+
   @objc private func statusClicked() {
-    if lastStatusIsError {
+    switch statusKind {
+    case .jsonError:
       let dirty = qd_editor_jump_to_json_error(editorView.core)
       editorView.handleDirty(dirty)
       panel.makeFirstResponder(editorView)
+    case .updateAvailable:
+      onOpenUpdate?()
+    case .info:
+      break
     }
   }
 

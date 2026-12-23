@@ -4,11 +4,13 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use quill_core::hotkey::HotkeySpec;
 use quill_core::json_tool::{JsonErrorKind, JsonOp};
 use quill_core::sql_tool::SqlOp;
+use quill_core::update::{summarize_release_notes, ReleaseInfo};
 use quill_core::{
     Command, Editor, JsonActionResult, LanguageMode, Selection, SelectionSet, SqlActionResult,
     ThemePalette,
@@ -32,7 +34,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
@@ -41,19 +44,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, TrackPopupMenu, BS_OWNERDRAW, CREATESTRUCTW, ES_AUTOHSCROLL,
-    GWLP_USERDATA, GWLP_WNDPROC, HICON, IDC_ARROW, MB_ICONINFORMATION, MB_OK, MF_CHECKED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
-    SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO,
-    SIF_PAGE, SIF_POS, SIF_RANGE, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOZORDER, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_STYLE,
-    WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPY, WM_CREATE, WM_CUT, WM_DESTROY,
-    WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETOBJECT, WM_GETTEXT,
-    WM_GETTEXTLENGTH, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_PASTE, WM_RBUTTONUP,
-    WM_SETFOCUS, WM_SETTEXT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WM_UNDO,
-    WM_VSCROLL, WNDCLASSW, WNDPROC, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_DISABLED,
-    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
+    GWLP_USERDATA, GWLP_WNDPROC, HICON, IDC_ARROW, IDNO, IDYES, MB_ICONINFORMATION,
+    MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MINMAXINFO, MSG, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP,
+    SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE,
+    SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_CONTEXTMENU, WM_COPY, WM_CREATE, WM_CUT, WM_DESTROY, WM_DPICHANGED,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETOBJECT, WM_GETTEXT, WM_GETTEXTLENGTH,
+    WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NULL, WM_PAINT, WM_PASTE, WM_RBUTTONUP, WM_SETFOCUS, WM_SETTEXT, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WM_UNDO, WM_VSCROLL, WNDCLASSW, WNDPROC, WS_BORDER,
+    WS_CHILD, WS_CLIPCHILDREN, WS_DISABLED, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 use crate::accessibility_uia;
@@ -62,6 +66,10 @@ use crate::editor_view::EditorRenderer;
 use crate::find_bar::FindBarState;
 use crate::hotkey::{reg_get_u32, reg_set_u32, to_wide_nul, HotkeyManager, HOTKEY_ID};
 use crate::ime::{handle_imm_composition, update_ime_position};
+use crate::updater::{
+    self, CheckOutcome, DownloadOutcome, DownloadProgress, UPDATE_CHECK_DONE_MSG,
+    UPDATE_DOWNLOAD_DONE_MSG, UPDATE_DOWNLOAD_PROGRESS_MSG,
+};
 
 const ID_COPY: isize = 11;
 const ID_SHORTCUT: isize = 12;
@@ -78,10 +86,15 @@ const ID_FIND_WORD: isize = 24;
 const ID_FIND_REGEX: isize = 25;
 const ID_TOGGLE: usize = 20;
 const ID_QUIT: usize = 21;
+const ID_UPDATE_OPEN_AVAILABLE: usize = 26;
+const ID_UPDATE_CHECK: usize = 27;
+const ID_UPDATE_CANCEL_DOWNLOAD: usize = 28;
+const ID_UPDATE_AUTO_TOGGLE: usize = 29;
 const ID_CTX_CUT: usize = 30;
 const ID_CTX_COPY: usize = 31;
 const ID_CTX_PASTE: usize = 32;
 const ID_CTX_SELECT_ALL: usize = 33;
+const ID_UPDATE_PILL: isize = 34;
 const EN_CHANGE_CODE: u32 = 0x0300;
 const ID_PREF_BASE: usize = 50;
 const ID_JSON_BASE: usize = 100;
@@ -92,6 +105,7 @@ const TIMER_CARET: usize = 1;
 const TIMER_DRAFT: usize = 2;
 const TIMER_ASYNC: usize = 3;
 const TIMER_STATUS: usize = 4;
+const TIMER_AUTO_UPDATE: usize = 5;
 
 fn colorref(rgb: u32) -> COLORREF {
     COLORREF(((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF))
@@ -153,6 +167,7 @@ pub struct AppState {
     pub copy_btn: HWND,
     pub shortcut_btn: HWND,
     pub language_btn: HWND,
+    pub update_btn: HWND,
     pub editor: Editor,
     pub renderer: EditorRenderer,
     pub hotkeys: HotkeyManager,
@@ -177,6 +192,13 @@ pub struct AppState {
     pub dragging: bool,
     pub composing: bool,
     pub pending_high_surrogate: Option<u16>,
+    pub available_update: Option<ReleaseInfo>,
+    pub update_checking: bool,
+    pub update_downloading: bool,
+    pub update_cancel: Option<Arc<AtomicBool>>,
+    pub update_check_slot: Arc<Mutex<Option<(bool, CheckOutcome)>>>,
+    pub update_progress_slot: Arc<Mutex<Option<DownloadProgress>>>,
+    pub update_done_slot: Arc<Mutex<Option<DownloadOutcome>>>,
 }
 
 impl AppState {
@@ -281,25 +303,48 @@ impl AppState {
             }
             let compact = r.right < self.unit(520);
             let copy_w = if compact { self.unit(108) } else { self.unit(188) };
+            let copy_x = r.right - self.unit(14) - copy_w;
             let btn_y = r.bottom - self.unit(43);
             let btn_h = self.unit(32);
             let _ = MoveWindow(
                 self.copy_btn,
-                r.right - self.unit(14) - copy_w,
+                copy_x,
                 btn_y,
                 copy_w,
                 btn_h,
                 true,
             );
             let _ = MoveWindow(self.shortcut_btn, self.unit(14), btn_y, self.unit(168), btn_h, true);
+            let lang_x = self.unit(188);
+            let lang_w = if compact { self.unit(88) } else { self.unit(120) };
             let _ = MoveWindow(
                 self.language_btn,
-                self.unit(188),
+                lang_x,
                 btn_y,
-                if compact { self.unit(88) } else { self.unit(120) },
+                lang_w,
                 btn_h,
                 true,
             );
+            let pill_x = lang_x + lang_w + self.unit(8);
+            let pill_max_w = copy_x - self.unit(8) - pill_x;
+            if let Some(ref rel) = self.available_update {
+                if !self.update_downloading && pill_max_w >= self.unit(108) {
+                    let label = if pill_max_w >= self.unit(148) {
+                        format!("发现新版本 v{}", rel.version)
+                    } else {
+                        format!("新版本 v{}", rel.version)
+                    };
+                    let lbl = to_wide_nul(&label);
+                    let _ = SetWindowTextW(self.update_btn, PCWSTR(lbl.as_ptr()));
+                    let _ = MoveWindow(self.update_btn, pill_x, btn_y, pill_max_w, btn_h, true);
+                    let _ = ShowWindow(self.update_btn, SW_SHOW);
+                    let _ = InvalidateRect(self.update_btn, None, true);
+                } else {
+                    let _ = ShowWindow(self.update_btn, SW_HIDE);
+                }
+            } else {
+                let _ = ShowWindow(self.update_btn, SW_HIDE);
+            }
             let _ = InvalidateRect(self.frame, None, true);
         }
         // R4: refresh scrollbar range/page immediately after resize or find-bar toggle.
@@ -584,6 +629,294 @@ impl AppState {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &self.tray);
         }
+        self.update_tray_tooltip();
+    }
+
+    fn update_tray_tooltip(&mut self) {
+        let text = if self.update_downloading {
+            "轻写 · 正在下载更新…".to_string()
+        } else if let Some(ref rel) = self.available_update {
+            format!("轻写 · 发现新版本 v{}", rel.version)
+        } else {
+            "轻写".to_string()
+        };
+        let mut tip = [0u16; 128];
+        for (dst, src) in tip.iter_mut().take(127).zip(text.encode_utf16()) {
+            *dst = src;
+        }
+        self.tray.uFlags = NIF_TIP;
+        self.tray.szTip = tip;
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &self.tray);
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_downloading || self.update_checking {
+            if manual && self.update_checking {
+                self.show_status("正在检查更新…".to_string(), false, true);
+            }
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.show_status("正在检查更新…".to_string(), false, false);
+        }
+        updater::spawn_check(
+            self.frame.0 as isize,
+            manual,
+            Arc::clone(&self.update_check_slot),
+        );
+    }
+
+    fn prompt_update_dialog(&mut self, release: &ReleaseInfo) {
+        let summary = summarize_release_notes(&release.notes, 480);
+        let body = if summary.is_empty() {
+            "（此版本未填写更新说明）".to_string()
+        } else {
+            summary
+        };
+        let size_note = if release.asset_size > 0 {
+            format!("（约 {:.1} MB）", release.asset_size as f64 / (1024.0 * 1024.0))
+        } else {
+            String::new()
+        };
+        let can_download = release.asset_url.is_some() && release.checksums_url.is_some();
+        let hint = if can_download {
+            "点击「是」在应用内下载并校验 SHA-256；\n点击「否」打开 GitHub 发布页；\n点击「取消」稍后再说。"
+        } else {
+            "当前版本缺少安装包或校验文件。\n点击「是」或「否」打开 GitHub 发布页；\n点击「取消」稍后再说。"
+        };
+        let text = format!(
+            "发现轻写新版本 v{}{size_note}\n当前版本：v{}\n\n更新内容：\n{body}\n\n{hint}",
+            release.version,
+            updater::CURRENT_VERSION
+        );
+        let msg = to_wide_nul(&text);
+        let cap = to_wide_nul("软件更新");
+        let choice = unsafe {
+            let _ = SetForegroundWindow(self.frame);
+            MessageBoxW(
+                self.frame,
+                PCWSTR(msg.as_ptr()),
+                PCWSTR(cap.as_ptr()),
+                MB_YESNOCANCEL | MB_ICONINFORMATION,
+            )
+        };
+        if choice == IDYES {
+            if can_download {
+                self.start_update_download(release.clone());
+            } else {
+                updater::open_url(&release.html_url);
+            }
+        } else if choice == IDNO {
+            updater::open_url(&release.html_url);
+        }
+    }
+
+    fn start_update_download(&mut self, release: ReleaseInfo) {
+        if self.update_downloading {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Some(Arc::clone(&cancel));
+        self.update_downloading = true;
+        self.update_tray_tooltip();
+        self.layout();
+        self.show_status(format!("正在准备下载 v{}…", release.version), false, false);
+        updater::spawn_download_and_verify(
+            self.frame.0 as isize,
+            release,
+            cancel,
+            Arc::clone(&self.update_progress_slot),
+            Arc::clone(&self.update_done_slot),
+        );
+    }
+
+    fn handle_update_check_done(&mut self) {
+        self.update_checking = false;
+        let payload = self
+            .update_check_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let Some((manual, outcome)) = payload else {
+            return;
+        };
+        match outcome {
+            CheckOutcome::Available(release) => {
+                self.available_update = Some(release.clone());
+                self.update_tray_tooltip();
+                self.layout();
+                if manual {
+                    self.show_status(String::new(), false, false);
+                    self.prompt_update_dialog(&release);
+                }
+            }
+            CheckOutcome::UpToDate => {
+                self.available_update = None;
+                self.update_tray_tooltip();
+                self.layout();
+                if manual {
+                    self.show_status(String::new(), false, false);
+                    let msg = to_wide_nul(&format!(
+                        "轻写 v{} 已是最新正式版本。",
+                        updater::CURRENT_VERSION
+                    ));
+                    let cap = to_wide_nul("检查更新");
+                    unsafe {
+                        MessageBoxW(
+                            self.frame,
+                            PCWSTR(msg.as_ptr()),
+                            PCWSTR(cap.as_ptr()),
+                            MB_OK | MB_ICONINFORMATION,
+                        );
+                    }
+                }
+            }
+            CheckOutcome::Error(err) => {
+                if manual {
+                    self.show_status(String::new(), false, false);
+                    let msg = to_wide_nul(&format!("{err}\n\n是否打开 GitHub 发布页手动查看？"));
+                    let cap = to_wide_nul("检查更新失败");
+                    let choice = unsafe {
+                        MessageBoxW(
+                            self.frame,
+                            PCWSTR(msg.as_ptr()),
+                            PCWSTR(cap.as_ptr()),
+                            MB_YESNO | MB_ICONWARNING,
+                        )
+                    };
+                    if choice == IDYES {
+                        updater::open_url(updater::releases_page_url());
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_update_download_progress(&mut self) {
+        let progress = self
+            .update_progress_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let Some(progress) = progress else {
+            return;
+        };
+        let ver = self
+            .available_update
+            .as_ref()
+            .map(|r| r.version.as_str())
+            .unwrap_or("");
+        if progress.verifying {
+            self.show_status("正在校验安装包 SHA-256…".to_string(), false, false);
+        } else if let Some(total) = progress.total.filter(|&t| t > 0) {
+            let pct = ((progress.downloaded as f64 / total as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u32;
+            self.show_status(format!("正在下载 v{ver}（{pct}%）…"), false, false);
+        } else {
+            let mb = progress.downloaded as f64 / (1024.0 * 1024.0);
+            self.show_status(format!("正在下载 v{ver}（{mb:.1} MB）…"), false, false);
+        }
+    }
+
+    fn handle_update_download_done(&mut self) {
+        self.update_downloading = false;
+        self.update_cancel = None;
+        self.update_tray_tooltip();
+        let outcome = self
+            .update_done_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let Some(outcome) = outcome else {
+            self.layout();
+            return;
+        };
+        match outcome {
+            DownloadOutcome::Cancelled => {
+                self.layout();
+                self.show_status("已取消下载更新".to_string(), false, true);
+            }
+            DownloadOutcome::Error {
+                message,
+                release_url,
+            } => {
+                self.layout();
+                self.show_status(String::new(), false, false);
+                let msg = to_wide_nul(&format!("{message}\n\n是否打开 GitHub 发布页手动下载？"));
+                let cap = to_wide_nul("更新下载失败");
+                let choice = unsafe {
+                    MessageBoxW(
+                        self.frame,
+                        PCWSTR(msg.as_ptr()),
+                        PCWSTR(cap.as_ptr()),
+                        MB_YESNO | MB_ICONWARNING,
+                    )
+                };
+                if choice == IDYES {
+                    updater::open_url(&release_url);
+                }
+            }
+            DownloadOutcome::Verified {
+                path,
+                version,
+                is_installer,
+            } => {
+                self.available_update = None;
+                self.update_tray_tooltip();
+                self.layout();
+                self.show_status(String::new(), false, false);
+                if is_installer {
+                    let draft_warn = if !self.editor.is_empty() {
+                        "\n\n注意：当前窗口中仍有未复制的文本，退出后将被清空，请确认已备份。"
+                    } else {
+                        ""
+                    };
+                    let text = format!(
+                        "轻写 v{version} 安装包已下载并通过 SHA-256 校验。\n是否现在启动安装程序并退出当前轻写？{draft_warn}"
+                    );
+                    let msg = to_wide_nul(&text);
+                    let cap = to_wide_nul("安装更新");
+                    let choice = unsafe {
+                        MessageBoxW(
+                            self.frame,
+                            PCWSTR(msg.as_ptr()),
+                            PCWSTR(cap.as_ptr()),
+                            MB_YESNO | MB_ICONINFORMATION,
+                        )
+                    };
+                    if choice == IDYES {
+                        if updater::launch_installer(&path) {
+                            self.editor.clean_exit();
+                            unsafe {
+                                let _ = DestroyWindow(self.frame);
+                            }
+                        } else {
+                            updater::reveal_in_explorer(&path);
+                        }
+                    } else {
+                        updater::reveal_in_explorer(&path);
+                    }
+                } else {
+                    updater::reveal_in_explorer(&path);
+                    let msg = to_wide_nul(&format!(
+                        "轻写 v{version} 便携版已下载并通过 SHA-256 校验，已在资源管理器中定位文件。退出当前版本后替换即可使用。"
+                    ));
+                    let cap = to_wide_nul("下载完成");
+                    unsafe {
+                        MessageBoxW(
+                            self.frame,
+                            PCWSTR(msg.as_ptr()),
+                            PCWSTR(cap.as_ptr()),
+                            MB_OK | MB_ICONINFORMATION,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn show_shortcut_menu(&mut self, from_tray: bool) {
@@ -601,6 +934,24 @@ impl AppState {
                 let flags = MF_STRING | if self.hotkeys.current == Some(*spec) { MF_CHECKED } else { Default::default() };
                 let _ = AppendMenuW(menu, flags, ID_PREF_BASE + i, PCWSTR(name.as_ptr()));
             }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            if let Some(ref rel) = self.available_update {
+                let avail = to_wide_nul(&format!("发现新版本 v{}…", rel.version));
+                let _ = AppendMenuW(menu, MF_STRING, ID_UPDATE_OPEN_AVAILABLE, PCWSTR(avail.as_ptr()));
+            }
+            if self.update_downloading {
+                let cancel = to_wide_nul("取消下载更新");
+                let _ = AppendMenuW(menu, MF_STRING, ID_UPDATE_CANCEL_DOWNLOAD, PCWSTR(cancel.as_ptr()));
+            } else if self.update_checking {
+                let checking = to_wide_nul("正在检查更新…");
+                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_UPDATE_CHECK, PCWSTR(checking.as_ptr()));
+            } else {
+                let check = to_wide_nul("检查更新…");
+                let _ = AppendMenuW(menu, MF_STRING, ID_UPDATE_CHECK, PCWSTR(check.as_ptr()));
+            }
+            let auto_lbl = to_wide_nul("启动时自动检查更新");
+            let auto_flags = MF_STRING | if updater::auto_check_enabled() { MF_CHECKED } else { Default::default() };
+            let _ = AppendMenuW(menu, auto_flags, ID_UPDATE_AUTO_TOGGLE, PCWSTR(auto_lbl.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let quit = to_wide_nul("退出轻写");
             let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, PCWSTR(quit.as_ptr()));
@@ -631,6 +982,27 @@ impl AppState {
             if cmd == ID_QUIT {
                 self.editor.clean_exit();
                 let _ = DestroyWindow(self.frame);
+                return;
+            }
+            if cmd == ID_UPDATE_OPEN_AVAILABLE {
+                if let Some(rel) = self.available_update.clone() {
+                    self.prompt_update_dialog(&rel);
+                }
+                return;
+            }
+            if cmd == ID_UPDATE_CHECK {
+                self.start_update_check(true);
+                return;
+            }
+            if cmd == ID_UPDATE_CANCEL_DOWNLOAD {
+                if let Some(flag) = &self.update_cancel {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                return;
+            }
+            if cmd == ID_UPDATE_AUTO_TOGGLE {
+                let next = !updater::auto_check_enabled();
+                updater::set_auto_check_enabled(next);
                 return;
             }
             if cmd == ID_TOGGLE {
@@ -765,6 +1137,8 @@ impl AppState {
                 SelectObject(dc, ob);
                 let _ = DeleteObject(b);
                 SetTextColor(dc, colorref(if disabled { palette.secondary } else { 0xFFFFFF }));
+            } else if di.CtlID == ID_UPDATE_PILL as u32 {
+                SetTextColor(dc, colorref(palette.accent));
             } else {
                 SetTextColor(dc, colorref(palette.secondary));
             }
@@ -1446,6 +1820,21 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 None,
             )
             .unwrap();
+            let update_btn = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                w!(""),
+                WS_CHILD | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_OWNERDRAW as u32),
+                0,
+                0,
+                1,
+                1,
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::HMENU(ID_UPDATE_PILL as *mut _),
+                instance,
+                None,
+            )
+            .unwrap();
 
             let editor = Editor::new(draft_file_path(), None);
             let mut renderer = EditorRenderer::new().expect("Direct2D/DirectWrite init failed");
@@ -1458,6 +1847,7 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 copy_btn,
                 shortcut_btn,
                 language_btn,
+                update_btn,
                 editor,
                 renderer,
                 hotkeys: HotkeyManager::new(),
@@ -1482,6 +1872,13 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 dragging: false,
                 composing: false,
                 pending_high_surrogate: None,
+                available_update: None,
+                update_checking: false,
+                update_downloading: false,
+                update_cancel: None,
+                update_check_slot: Arc::new(Mutex::new(None)),
+                update_progress_slot: Arc::new(Mutex::new(None)),
+                update_done_slot: Arc::new(Mutex::new(None)),
             };
             state.rebuild_ui_font();
             state.update_theme();
@@ -1496,6 +1893,9 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             SetTimer(hwnd, TIMER_CARET, 530, None);
             SetTimer(hwnd, TIMER_DRAFT, 900, None);
             SetTimer(hwnd, TIMER_ASYNC, 60, None);
+            if updater::should_run_startup_check() {
+                SetTimer(hwnd, TIMER_AUTO_UPDATE, 3000, None);
+            }
 
             let rc = Rc::new(RefCell::new(state));
             STATE.with(|slot| *slot.borrow_mut() = Some(rc));
@@ -1520,6 +1920,10 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                     let _ = KillTimer(hwnd, TIMER_STATUS);
                     st.show_status(String::new(), false, false);
                 }
+                TIMER_AUTO_UPDATE => {
+                    let _ = KillTimer(hwnd, TIMER_AUTO_UPDATE);
+                    st.start_update_check(false);
+                }
                 _ => {}
             });
             LRESULT(0)
@@ -1531,6 +1935,12 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 ID_COPY => st.copy_all_and_hide(),
                 ID_SHORTCUT => st.show_shortcut_menu(false),
                 ID_LANGUAGE => st.show_language_menu(),
+                ID_UPDATE_PILL => {
+                    if let Some(rel) = st.available_update.clone() {
+                        st.prompt_update_dialog(&rel);
+                        let _ = SetFocus(st.editor_hwnd);
+                    }
+                }
                 ID_FIND_QUERY if notify == EN_CHANGE_CODE => {
                     st.find_bar.query = read_hwnd_text(st.find_query_edit);
                     st.rerun_find(false);
@@ -1612,6 +2022,18 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
         }
         REOPEN_MSG => {
             with_state(|st| st.show_on_active_monitor());
+            LRESULT(0)
+        }
+        UPDATE_CHECK_DONE_MSG => {
+            with_state(|st| st.handle_update_check_done());
+            LRESULT(0)
+        }
+        UPDATE_DOWNLOAD_PROGRESS_MSG => {
+            with_state(|st| st.handle_update_download_progress());
+            LRESULT(0)
+        }
+        UPDATE_DOWNLOAD_DONE_MSG => {
+            with_state(|st| st.handle_update_download_done());
             LRESULT(0)
         }
         WM_HOTKEY => {

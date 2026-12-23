@@ -3,9 +3,9 @@
 //! and must be called from the main thread unless noted otherwise.
 #![allow(clippy::missing_safety_doc)]
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
 use std::sync::Arc;
@@ -19,6 +19,10 @@ use quill_core::search::SearchOptions;
 use quill_core::segment::LanguageMode;
 use quill_core::selection::{Selection, SelectionSet};
 use quill_core::theme::ThemePalette;
+use quill_core::update::{
+    is_newer_version, is_trusted_download_url, parse_github_release, parse_sha256sums,
+    should_auto_check, verify_file_sha256, UpdateTarget,
+};
 use quill_core::viewport::{StyleRun, Utf16Range};
 
 pub type QdAsyncCallback = Option<extern "C" fn(ctx: *mut c_void)>;
@@ -1029,4 +1033,217 @@ pub unsafe extern "C" fn qd_hotkey_format(
 ) -> *mut c_char {
     let s = HotkeySpec::new(spec.modifiers, spec.key_code).format(mac_symbols);
     alloc_c_string(s, out_len)
+}
+
+#[repr(C)]
+pub struct QdUpdateInfo {
+    pub status: u8,
+    pub is_installer: bool,
+    pub _pad: [u8; 6],
+    pub asset_size: u64,
+    pub latest_version: *const c_char,
+    pub release_name: *const c_char,
+    pub notes: *const c_char,
+    pub html_url: *const c_char,
+    pub asset_name: *const c_char,
+    pub asset_url: *const c_char,
+    pub checksums_url: *const c_char,
+    pub error_message: *const c_char,
+    pub _opaque: *mut c_void,
+}
+
+#[allow(dead_code)]
+struct OwnedUpdateInfo {
+    latest_version: Option<CString>,
+    release_name: Option<CString>,
+    notes: Option<CString>,
+    html_url: Option<CString>,
+    asset_name: Option<CString>,
+    asset_url: Option<CString>,
+    checksums_url: Option<CString>,
+    error_message: Option<CString>,
+}
+
+fn opt_cstring(s: Option<&str>) -> Option<CString> {
+    s.and_then(|v| CString::new(v.replace('\0', "")).ok())
+}
+
+fn cstr_ptr(opt: &Option<CString>) -> *const c_char {
+    opt.as_ref().map_or(ptr::null(), |c| c.as_ptr())
+}
+
+fn zero_update_info() -> QdUpdateInfo {
+    QdUpdateInfo {
+        status: 2,
+        is_installer: false,
+        _pad: [0; 6],
+        asset_size: 0,
+        latest_version: ptr::null(),
+        release_name: ptr::null(),
+        notes: ptr::null(),
+        html_url: ptr::null(),
+        asset_name: ptr::null(),
+        asset_url: ptr::null(),
+        checksums_url: ptr::null(),
+        error_message: ptr::null(),
+        _opaque: ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qd_update_parse_release(
+    json_utf8: *const c_char,
+    json_len: usize,
+    current_version_utf8: *const c_char,
+    target: u8,
+    out: *mut QdUpdateInfo,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    *out = zero_update_info();
+
+    let set_err = |msg: &str, out: *mut QdUpdateInfo| {
+        let owned = Box::new(OwnedUpdateInfo {
+            latest_version: None,
+            release_name: None,
+            notes: None,
+            html_url: None,
+            asset_name: None,
+            asset_url: None,
+            checksums_url: None,
+            error_message: opt_cstring(Some(msg)),
+        });
+        (*out).status = 2;
+        (*out).error_message = cstr_ptr(&owned.error_message);
+        (*out)._opaque = Box::into_raw(owned) as *mut c_void;
+    };
+
+    if json_utf8.is_null() || json_len == 0 || current_version_utf8.is_null() {
+        set_err("更新检查参数无效", out);
+        return false;
+    }
+    let Some(update_target) = UpdateTarget::from_u8(target) else {
+        set_err("不支持的更新平台标识", out);
+        return false;
+    };
+    let json_bytes = slice::from_raw_parts(json_utf8 as *const u8, json_len);
+    let Ok(json_str) = std::str::from_utf8(json_bytes) else {
+        set_err("更新响应不是有效的 UTF-8 文本", out);
+        return false;
+    };
+    let Ok(current_version) = CStr::from_ptr(current_version_utf8).to_str() else {
+        set_err("当前版本号编码无效", out);
+        return false;
+    };
+
+    match parse_github_release(json_str, update_target) {
+        Ok(info) => {
+            let has_update = is_newer_version(current_version, &info.version);
+            let owned = Box::new(OwnedUpdateInfo {
+                latest_version: opt_cstring(Some(&info.version)),
+                release_name: opt_cstring(Some(&info.release_name)),
+                notes: opt_cstring(Some(&info.notes)),
+                html_url: opt_cstring(Some(&info.html_url)),
+                asset_name: opt_cstring(info.asset_name.as_deref()),
+                asset_url: opt_cstring(info.asset_url.as_deref()),
+                checksums_url: opt_cstring(info.checksums_url.as_deref()),
+                error_message: None,
+            });
+            *out = QdUpdateInfo {
+                status: if has_update { 1 } else { 0 },
+                is_installer: info.is_installer,
+                _pad: [0; 6],
+                asset_size: info.asset_size,
+                latest_version: cstr_ptr(&owned.latest_version),
+                release_name: cstr_ptr(&owned.release_name),
+                notes: cstr_ptr(&owned.notes),
+                html_url: cstr_ptr(&owned.html_url),
+                asset_name: cstr_ptr(&owned.asset_name),
+                asset_url: cstr_ptr(&owned.asset_url),
+                checksums_url: cstr_ptr(&owned.checksums_url),
+                error_message: ptr::null(),
+                _opaque: Box::into_raw(owned) as *mut c_void,
+            };
+            true
+        }
+        Err(err) => {
+            set_err(&err, out);
+            false
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qd_update_info_free(info: *mut QdUpdateInfo) {
+    if info.is_null() {
+        return;
+    }
+    if !(*info)._opaque.is_null() {
+        let _ = Box::from_raw((*info)._opaque as *mut OwnedUpdateInfo);
+    }
+    *info = zero_update_info();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qd_update_is_trusted_url(url_utf8: *const c_char) -> bool {
+    if url_utf8.is_null() {
+        return false;
+    }
+    CStr::from_ptr(url_utf8)
+        .to_str()
+        .map(is_trusted_download_url)
+        .unwrap_or(false)
+}
+
+#[no_mangle]
+pub extern "C" fn qd_update_should_auto_check(last_check_epoch: u64, now_epoch: u64) -> bool {
+    should_auto_check(last_check_epoch, now_epoch)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qd_update_lookup_sha256(
+    sums_utf8: *const c_char,
+    sums_len: usize,
+    filename_utf8: *const c_char,
+    out_len: *mut usize,
+) -> *mut c_char {
+    if !out_len.is_null() {
+        *out_len = 0;
+    }
+    if sums_utf8.is_null() || sums_len == 0 || filename_utf8.is_null() {
+        return ptr::null_mut();
+    }
+    let bytes = slice::from_raw_parts(sums_utf8 as *const u8, sums_len);
+    let Ok(sums) = std::str::from_utf8(bytes) else {
+        return ptr::null_mut();
+    };
+    let Ok(filename) = CStr::from_ptr(filename_utf8).to_str() else {
+        return ptr::null_mut();
+    };
+    match parse_sha256sums(sums, filename) {
+        Some(hex) => alloc_c_string(hex, out_len),
+        None => ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qd_update_verify_file_sha256(
+    file_path_utf8: *const c_char,
+    expected_hex_utf8: *const c_char,
+) -> i32 {
+    if file_path_utf8.is_null() || expected_hex_utf8.is_null() {
+        return -1;
+    }
+    let Ok(path_str) = CStr::from_ptr(file_path_utf8).to_str() else {
+        return -1;
+    };
+    let Ok(expected) = CStr::from_ptr(expected_hex_utf8).to_str() else {
+        return -1;
+    };
+    match verify_file_sha256(Path::new(path_str), expected) {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(_) => -1,
+    }
 }

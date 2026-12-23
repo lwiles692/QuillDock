@@ -13,6 +13,7 @@ SOURCES=(
     mac/LayoutCache.swift
     mac/FindBarView.swift
     mac/HotkeyManager.swift
+    mac/UpdateManager.swift
     mac/EditorView.swift
     mac/EditorTextInput.swift
     mac/EditorAccessibility.swift

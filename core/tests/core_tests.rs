@@ -531,6 +531,276 @@ fn hotkey_validation_and_roundtrip() {
     assert!(!HotkeySpec::new(0, b'A' as u32).is_valid());
 }
 
+#[test]
+fn update_semver_parsing_and_ordering() {
+    use quill_core::update::{is_newer_version, SemVer};
+
+    assert_eq!(
+        SemVer::parse("v2.0.0"),
+        Some(SemVer {
+            major: 2,
+            minor: 0,
+            patch: 0,
+            prerelease: None,
+        })
+    );
+    assert_eq!(
+        SemVer::parse("2.1"),
+        Some(SemVer {
+            major: 2,
+            minor: 1,
+            patch: 0,
+            prerelease: None,
+        })
+    );
+    assert_eq!(
+        SemVer::parse("V2.3.4-rc.1+build.9"),
+        Some(SemVer {
+            major: 2,
+            minor: 3,
+            patch: 4,
+            prerelease: Some("rc.1".to_string()),
+        })
+    );
+    assert!(SemVer::parse("").is_none());
+    assert!(SemVer::parse("abc").is_none());
+    assert!(SemVer::parse("1.2.3.4").is_none());
+    assert!(SemVer::parse("1.2.3-").is_none());
+    assert!(SemVer::parse("1.2.3-rc..1").is_none());
+
+    assert!(is_newer_version("v2.0.0", "2.0.1"));
+    assert!(is_newer_version("2.2.0", "2.10.0"));
+    assert!(is_newer_version("2.1.0-rc.1", "2.1.0"));
+    assert!(is_newer_version("2.1.0-rc.2", "2.1.0-rc.10"));
+    assert!(is_newer_version("2.1.0-1", "2.1.0-alpha"));
+    assert!(!is_newer_version("2.1.0", "2.1.0"));
+    assert!(!is_newer_version("2.1.0", "2.1.0-rc.1"));
+    assert!(!is_newer_version("2.1.0", "v2.0.9"));
+    assert!(!is_newer_version("2.0.0", "invalid"));
+}
+
+#[test]
+fn update_url_and_filename_validation() {
+    use quill_core::update::{
+        is_trusted_download_url, is_trusted_release_page_url, sanitize_asset_filename,
+        should_auto_check, CHECK_INTERVAL_SECS,
+    };
+
+    assert!(is_trusted_download_url(
+        "https://github.com/lwiles692/QuillDock/releases/download/v2.1.0/QuillDock-2.1.0-macOS-arm64.dmg"
+    ));
+    assert!(is_trusted_download_url(
+        "https://api.github.com/repos/lwiles692/QuillDock/releases/latest"
+    ));
+    assert!(is_trusted_download_url(
+        "https://objects.githubusercontent.com/github-production-release-asset-123/file.dmg"
+    ));
+    assert!(is_trusted_download_url(
+        "https://release-assets.githubusercontent.com/some/path"
+    ));
+
+    assert!(!is_trusted_download_url("http://github.com/lwiles692/QuillDock"));
+    assert!(!is_trusted_download_url("https://user:pass@github.com/file.dmg"));
+    assert!(!is_trusted_download_url("https://github.com:443/file.dmg"));
+    assert!(!is_trusted_download_url("https://github.com.evil.com/file.dmg"));
+    assert!(!is_trusted_download_url("https://evilgithubusercontent.com/file.dmg"));
+    assert!(!is_trusted_download_url("https://.githubusercontent.com/file.dmg"));
+    assert!(!is_trusted_download_url("https://github.com/file\n.dmg"));
+
+    assert!(is_trusted_release_page_url(
+        "https://github.com/lwiles692/QuillDock"
+    ));
+    assert!(is_trusted_release_page_url(
+        "https://github.com/lwiles692/QuillDock/releases/tag/v2.1.0"
+    ));
+    assert!(!is_trusted_release_page_url(
+        "https://github.com/lwiles692/QuillDockEvil/releases"
+    ));
+    assert!(!is_trusted_release_page_url(
+        "https://example.com/lwiles692/QuillDock/releases"
+    ));
+
+    assert_eq!(
+        sanitize_asset_filename("QuillDock-2.1.0-macOS-arm64.dmg"),
+        Some("QuillDock-2.1.0-macOS-arm64.dmg".to_string())
+    );
+    assert_eq!(
+        sanitize_asset_filename("QuillDock-2.1.0-windows-x64-setup.exe"),
+        Some("QuillDock-2.1.0-windows-x64-setup.exe".to_string())
+    );
+    assert!(sanitize_asset_filename("../QuillDock.dmg").is_none());
+    assert!(sanitize_asset_filename("dir/QuillDock.exe").is_none());
+    assert!(sanitize_asset_filename("dir\\QuillDock.exe").is_none());
+    assert!(sanitize_asset_filename("QuillDock.sh").is_none());
+    assert!(sanitize_asset_filename("CON.exe").is_none());
+    assert!(sanitize_asset_filename("nul.dmg").is_none());
+    assert!(sanitize_asset_filename("COM1.exe").is_none());
+    assert!(sanitize_asset_filename("lpt9.exe").is_none());
+    assert!(sanitize_asset_filename("foo:bar.exe").is_none());
+    assert!(sanitize_asset_filename("").is_none());
+
+    assert!(should_auto_check(0, 100));
+    assert!(!should_auto_check(1_000, 1_000 + CHECK_INTERVAL_SECS - 1));
+    assert!(should_auto_check(1_000, 1_000 + CHECK_INTERVAL_SECS));
+    assert!(!should_auto_check(2_000, 1_000));
+}
+
+#[test]
+fn update_parse_github_release_and_asset_matching() {
+    use quill_core::update::{
+        parse_github_release, summarize_release_notes, UpdateTarget, RELEASES_PAGE_URL,
+    };
+
+    let payload = r#"{
+        "tag_name": "v2.1.0",
+        "name": "\u8f7b\u5199 v2.1.0 \ud83d\ude80",
+        "draft": false,
+        "prerelease": false,
+        "html_url": "https://github.com/lwiles692/QuillDock/releases/tag/v2.1.0",
+        "body": "  \u65b0\u589e\u68c0\u67e5\u66f4\u65b0\r\n\u4fee\u590d\u82e5\u5e72\u95ee\u9898  ",
+        "assets": [
+            {
+                "name": "QuillDock-2.1.0-macOS-arm64.dmg",
+                "size": 1234567,
+                "browser_download_url": "https://github.com/lwiles692/QuillDock/releases/download/v2.1.0/QuillDock-2.1.0-macOS-arm64.dmg"
+            },
+            {
+                "name": "QuillDock-2.1.0-macOS-universal.dmg",
+                "size": 2234567,
+                "browser_download_url": "https://github.com/lwiles692/QuillDock/releases/download/v2.1.0/QuillDock-2.1.0-macOS-universal.dmg"
+            },
+            {
+                "name": "QuillDock-2.1.0-windows-x64-setup.exe",
+                "size": 3234567,
+                "browser_download_url": "https://github.com/lwiles692/QuillDock/releases/download/v2.1.0/QuillDock-2.1.0-windows-x64-setup.exe"
+            },
+            {
+                "name": "QuillDock-x64.exe",
+                "size": 3000000,
+                "browser_download_url": "https://github.com/lwiles692/QuillDock/releases/download/v2.1.0/QuillDock-x64.exe"
+            },
+            {
+                "name": "QuillDock-arm64.exe",
+                "size": 3100000,
+                "browser_download_url": "https://github.com/lwiles692/QuillDock/releases/download/v2.1.0/QuillDock-arm64.exe"
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "size": 512,
+                "browser_download_url": "https://github.com/lwiles692/QuillDock/releases/download/v2.1.0/SHA256SUMS.txt"
+            },
+            {
+                "name": "evil.dmg",
+                "size": 100,
+                "browser_download_url": "https://evil.example.com/evil.dmg"
+            }
+        ]
+    }"#;
+
+    let mac_arm = parse_github_release(payload, UpdateTarget::MacArm64).unwrap();
+    assert_eq!(mac_arm.version, "2.1.0");
+    assert_eq!(mac_arm.release_name, "轻写 v2.1.0 🚀");
+    assert_eq!(mac_arm.notes, "新增检查更新\n修复若干问题");
+    assert_eq!(
+        mac_arm.asset_name.as_deref(),
+        Some("QuillDock-2.1.0-macOS-arm64.dmg")
+    );
+    assert_eq!(mac_arm.asset_size, 1_234_567);
+    assert!(mac_arm.is_installer);
+    assert!(mac_arm.checksums_url.is_some());
+
+    let mac_x64 = parse_github_release(payload, UpdateTarget::MacX64).unwrap();
+    assert_eq!(
+        mac_x64.asset_name.as_deref(),
+        Some("QuillDock-2.1.0-macOS-universal.dmg")
+    );
+    assert!(mac_x64.is_installer);
+
+    let win_x64 = parse_github_release(payload, UpdateTarget::WindowsX64).unwrap();
+    assert_eq!(
+        win_x64.asset_name.as_deref(),
+        Some("QuillDock-2.1.0-windows-x64-setup.exe")
+    );
+    assert!(win_x64.is_installer);
+
+    let win_arm = parse_github_release(payload, UpdateTarget::WindowsArm64).unwrap();
+    assert_eq!(win_arm.asset_name.as_deref(), Some("QuillDock-arm64.exe"));
+    assert!(!win_arm.is_installer);
+
+    assert_eq!(summarize_release_notes("abcdef", 4), "abc…");
+    assert_eq!(summarize_release_notes("abc\r\ndef", 10), "abc\ndef");
+
+    // Draft and prerelease must be rejected.
+    let draft = r#"{"tag_name":"v2.1.0","draft":true,"prerelease":false}"#;
+    assert!(parse_github_release(draft, UpdateTarget::MacArm64).is_err());
+    let pre = r#"{"tag_name":"v2.1.0-rc.1","draft":false,"prerelease":true}"#;
+    assert!(parse_github_release(pre, UpdateTarget::MacArm64).is_err());
+
+    // Untrusted html_url falls back to official releases page and untrusted asset is skipped.
+    let untrusted = r#"{
+        "tag_name": "v2.2.0",
+        "html_url": "https://evil.example.com/release",
+        "assets": [{
+            "name": "QuillDock-2.2.0-macOS-arm64.dmg",
+            "browser_download_url": "https://evil.example.com/QuillDock.dmg",
+            "size": 100
+        }]
+    }"#;
+    let info = parse_github_release(untrusted, UpdateTarget::MacArm64).unwrap();
+    assert_eq!(info.html_url, RELEASES_PAGE_URL);
+    assert!(info.asset_url.is_none());
+}
+
+#[test]
+fn update_sha256_vectors_and_sums_verification() {
+    use quill_core::update::{parse_sha256sums, sha256_bytes, verify_file_sha256};
+
+    assert_eq!(
+        sha256_bytes(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_bytes(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+
+    let abc_hash = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+    let sums = format!(
+        "# comment\r\nmalformed-line-without-whitespace\r\n{abc_hash}  QuillDock-2.1.0-macOS-arm64.dmg\r\n{abc_hash} *./QuillDock-2.1.0-windows-x64-setup.exe\r\n"
+    );
+    assert_eq!(
+        parse_sha256sums(&sums, "QuillDock-2.1.0-macOS-arm64.dmg").as_deref(),
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+    assert_eq!(
+        parse_sha256sums(&sums, "QuillDock-2.1.0-windows-x64-setup.exe").as_deref(),
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+    assert!(parse_sha256sums(&sums, "missing.dmg").is_none());
+
+    let dir = std::env::temp_dir().join(format!("quill_sha256_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("sample.bin");
+    std::fs::write(&file, b"abc").unwrap();
+
+    assert_eq!(verify_file_sha256(&file, abc_hash), Ok(true));
+    assert_eq!(
+        verify_file_sha256(
+            &file,
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        ),
+        Ok(false)
+    );
+    assert!(verify_file_sha256(&file, "not-a-hash").is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 proptest! {
     #[test]
     fn random_edits_undo_redo_are_exact(

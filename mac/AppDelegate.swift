@@ -1,9 +1,10 @@
 import AppKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuItemValidation {
   private var controller: PanelController!
   private var statusItem: NSStatusItem!
   private var hotkeys: HotkeyManager!
+  private let updater = UpdateManager()
   private var recorderPopover: NSPopover?
   private var cleanedUp = false
 
@@ -45,11 +46,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     setupStatusBar()
     controller.shortcutButton.target = self
     controller.shortcutButton.action = #selector(openShortcutPopover)
+    controller.onOpenUpdate = { [weak self] in self?.updater.presentUpdateWindow() }
+    updater.onStateChanged = { [weak self] in self?.syncUpdateUI() }
+    updater.onStatusMessage = { [weak self] msg, isError, autoHide in
+      self?.controller.showStatus(msg, isError: isError, autoHide: autoHide)
+    }
     updateHotkeyLabel()
 
     if !CommandLine.arguments.contains("--background") || hotkeys.current == nil {
       controller.show()
     }
+
+    #if !CHECKS
+      if !CommandLine.arguments.contains("--self-test") {
+        updater.scheduleStartupCheckIfNeeded()
+      }
+    #endif
 
     #if CHECKS
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
@@ -93,6 +105,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       || NSApp.currentEvent?.modifierFlags.contains(.control) == true
     {
       let menu = NSMenu()
+      if let update = updater.availableUpdate {
+        let availItem = makeItem("发现新版本 v\(update.latestVersion)…", #selector(openAvailableUpdate))
+        menu.addItem(availItem)
+        menu.addItem(.separator())
+      }
       menu.addItem(makeItem("显示或收起", #selector(toggle)))
       let sub = NSMenu()
       for (idx, preset) in HotkeyManager.presets.enumerated() {
@@ -102,6 +119,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         sub.addItem(item)
       }
       menu.setSubmenu(sub, for: menu.addItem(withTitle: "呼出快捷键", action: nil, keyEquivalent: ""))
+      menu.addItem(.separator())
+      let checkTitle: String
+      if updater.isDownloading {
+        checkTitle = "正在下载更新…"
+      } else if updater.isChecking {
+        checkTitle = "正在检查更新…"
+      } else {
+        checkTitle = "检查更新…"
+      }
+      let checkItem = makeItem(checkTitle, #selector(checkForUpdates))
+      checkItem.isEnabled = !updater.isChecking
+      menu.addItem(checkItem)
+      let autoItem = makeItem("启动时自动检查更新", #selector(toggleAutoCheckUpdates))
+      autoItem.state = updater.autoCheckEnabled ? .on : .off
+      menu.addItem(autoItem)
       menu.addItem(.separator())
       menu.addItem(makeItem("退出轻写", #selector(quit), "q"))
       menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY + 3), in: sender)
@@ -138,7 +170,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
   private func updateHotkeyLabel() {
     controller.shortcutButton.title = " " + hotkeys.title + "  ⌄"
-    statusItem.button?.toolTip = "轻写  \(hotkeys.title) · 右键打开菜单"
+    syncUpdateUI()
+  }
+
+  private func syncUpdateUI() {
+    let baseTip = "轻写  \(hotkeys.title) · 右键打开菜单"
+    if updater.isDownloading {
+      statusItem.button?.toolTip = "轻写 · 正在下载更新…"
+    } else if let update = updater.availableUpdate {
+      statusItem.button?.toolTip = "轻写 · 发现新版本 v\(update.latestVersion)"
+      controller.showUpdateHint(version: update.latestVersion)
+    } else {
+      statusItem.button?.toolTip = baseTip
+      controller.clearUpdateHint()
+    }
+  }
+
+  @objc private func checkForUpdates() { updater.checkForUpdates(manual: true) }
+  @objc private func openAvailableUpdate() { updater.presentUpdateWindow() }
+  @objc private func toggleAutoCheckUpdates() {
+    updater.autoCheckEnabled = !updater.autoCheckEnabled
+  }
+
+  func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+    if menuItem.action == #selector(checkForUpdates) {
+      if updater.isDownloading {
+        menuItem.title = "正在下载更新…"
+      } else if updater.isChecking {
+        menuItem.title = "正在检查更新…"
+      } else {
+        menuItem.title = "检查更新…"
+      }
+      return !updater.isChecking
+    }
+    if menuItem.action == #selector(toggleAutoCheckUpdates) {
+      menuItem.state = updater.autoCheckEnabled ? .on : .off
+      return true
+    }
+    return true
   }
 
   @objc private func closeEditor() { controller.handleEscapeOrClose() }
@@ -155,6 +224,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   private func setupMainMenu() {
     let main = NSMenu()
     let appMenu = NSMenu(title: "轻写")
+    appMenu.addItem(makeItem("检查更新…", #selector(checkForUpdates)))
+    let autoItem = makeItem("启动时自动检查更新", #selector(toggleAutoCheckUpdates))
+    autoItem.state = updater.autoCheckEnabled ? .on : .off
+    appMenu.addItem(autoItem)
+    appMenu.addItem(.separator())
     appMenu.addItem(makeItem("收起", #selector(closeEditor), "w"))
     appMenu.addItem(makeItem("退出轻写", #selector(quit), "q"))
 

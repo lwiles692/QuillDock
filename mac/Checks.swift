@@ -277,6 +277,71 @@ func runChecks(controller: PanelController, hotkeys: HotkeyManager) {
   controller.copyAllAndHide()
   check(pb.string(forType: .string) == large, "large Unicode round trip")
 
+  // Offline update FFI & UI hint checks
+  let sampleRelease = """
+    {"tag_name":"v2.1.0","name":"轻写 v2.1.0","draft":false,"prerelease":false,"html_url":"https://github.com/lwiles692/QuillDock/releases/tag/v2.1.0","body":"新增检查更新","assets":[{"name":"QuillDock-2.1.0-macOS-arm64.dmg","size":1024,"browser_download_url":"https://github.com/lwiles692/QuillDock/releases/download/v2.1.0/QuillDock-2.1.0-macOS-arm64.dmg"},{"name":"SHA256SUMS.txt","size":128,"browser_download_url":"https://github.com/lwiles692/QuillDock/releases/download/v2.1.0/SHA256SUMS.txt"}]}
+    """
+  var upd = QdUpdateInfo()
+  let parsedOK = sampleRelease.withCString { jsonPtr in
+    "2.0.0".withCString { curPtr in
+      qd_update_parse_release(
+        jsonPtr, sampleRelease.utf8.count, curPtr, UInt8(QD_UPDATE_TARGET_MAC_ARM64), &upd)
+    }
+  }
+  let parsedVer = upd.latest_version.map { String(cString: $0) }
+  let parsedAsset = upd.asset_name.map { String(cString: $0) }
+  check(
+    parsedOK && Int(upd.status) == QD_UPDATE_STATUS_AVAILABLE && parsedVer == "2.1.0"
+      && parsedAsset == "QuillDock-2.1.0-macOS-arm64.dmg",
+    "update FFI parses newer macOS release")
+  qd_update_info_free(&upd)
+
+  check(
+    "https://objects.githubusercontent.com/a/b.dmg".withCString { qd_update_is_trusted_url($0) }
+      && !"https://evil.example.com/b.dmg".withCString { qd_update_is_trusted_url($0) },
+    "update FFI validates trusted URLs")
+  check(
+    qd_update_should_auto_check(0, 100) && !qd_update_should_auto_check(1000, 2000)
+      && qd_update_should_auto_check(1000, 1000 + 86_400),
+    "update FFI auto-check throttle")
+
+  let abcHash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  let sumsText = "\(abcHash)  QuillDock-2.1.0-macOS-arm64.dmg\n"
+  var hashLen = 0
+  let hashPtr = sumsText.withCString { sPtr in
+    "QuillDock-2.1.0-macOS-arm64.dmg".withCString { fPtr in
+      qd_update_lookup_sha256(sPtr, sumsText.utf8.count, fPtr, &hashLen)
+    }
+  }
+  var lookedUpHash: String?
+  if let hashPtr = hashPtr {
+    lookedUpHash = String(decoding: UnsafeRawBufferPointer(start: hashPtr, count: hashLen), as: UTF8.self)
+    qd_string_free(hashPtr, hashLen)
+  }
+  check(lookedUpHash == abcHash, "update FFI parses SHA256SUMS.txt")
+
+  let tmpFile = URL(fileURLWithPath: NSTemporaryDirectory())
+    .appendingPathComponent("quill_update_check_\(ProcessInfo.processInfo.processIdentifier).bin")
+  try? Data("abc".utf8).write(to: tmpFile)
+  let matchRes = tmpFile.path.withCString { pPtr in
+    abcHash.withCString { hPtr in qd_update_verify_file_sha256(pPtr, hPtr) }
+  }
+  let badHash = String(repeating: "0", count: 64)
+  let mismatchRes = tmpFile.path.withCString { pPtr in
+    badHash.withCString { hPtr in qd_update_verify_file_sha256(pPtr, hPtr) }
+  }
+  try? FileManager.default.removeItem(at: tmpFile)
+  check(matchRes == 1 && mismatchRes == 0, "update FFI verifies file SHA-256")
+
+  controller.showStatus("simulated error", isError: true, autoHide: false)
+  controller.showUpdateHint(version: "2.1.0")
+  let preservedError = !controller.statusPill.isHidden && !controller.statusPill.title.contains("2.1.0")
+  controller.showStatus("ready", isError: false, autoHide: false)
+  controller.showUpdateHint(version: "2.1.0")
+  let hintShown = !controller.statusPill.isHidden && controller.statusPill.title.contains("2.1.0")
+  controller.clearUpdateHint()
+  check(preservedError && hintShown && controller.statusPill.isHidden, "update status pill preserves error, shows, and clears")
+
   if failed == 0 { print("ALL CHECKS PASSED") }
   pb.releaseGlobally()
   NSApp.terminate(nil)

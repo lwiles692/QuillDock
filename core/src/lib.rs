@@ -12,6 +12,7 @@ pub mod selection;
 pub mod sql_tool;
 pub mod theme;
 pub mod transaction;
+pub mod update;
 pub mod viewport;
 
 pub use buffer::{LineEnding, TextBuffer};

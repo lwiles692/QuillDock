@@ -337,6 +337,47 @@ QdThemePalette qd_theme_palette(bool dark);
 bool qd_hotkey_validate(QdHotkeySpec spec);
 char *qd_hotkey_format(QdHotkeySpec spec, bool mac_symbols, size_t *out_len);
 
+/* Updates */
+enum {
+    QD_UPDATE_TARGET_MAC_ARM64 = 0,
+    QD_UPDATE_TARGET_MAC_X64 = 1,
+    QD_UPDATE_TARGET_WIN_X64 = 2,
+    QD_UPDATE_TARGET_WIN_ARM64 = 3
+};
+
+enum {
+    QD_UPDATE_STATUS_UP_TO_DATE = 0,
+    QD_UPDATE_STATUS_AVAILABLE = 1,
+    QD_UPDATE_STATUS_ERROR = 2
+};
+
+typedef struct {
+    uint8_t status;
+    bool is_installer;
+    uint8_t _pad[6];
+    uint64_t asset_size;
+    const char *latest_version;
+    const char *release_name;
+    const char *notes;
+    const char *html_url;
+    const char *asset_name;
+    const char *asset_url;
+    const char *checksums_url;
+    const char *error_message;
+    void *_opaque;
+} QdUpdateInfo;
+
+bool qd_update_parse_release(const char *json_utf8, size_t json_len,
+                             const char *current_version_utf8, uint8_t target,
+                             QdUpdateInfo *out);
+void qd_update_info_free(QdUpdateInfo *info);
+bool qd_update_is_trusted_url(const char *url_utf8);
+bool qd_update_should_auto_check(uint64_t last_check_epoch, uint64_t now_epoch);
+char *qd_update_lookup_sha256(const char *sums_utf8, size_t sums_len,
+                              const char *filename_utf8, size_t *out_len);
+int32_t qd_update_verify_file_sha256(const char *file_path_utf8,
+                                     const char *expected_hex_utf8);
+
 #ifdef __cplusplus
 }
 #endif

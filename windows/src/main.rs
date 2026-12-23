@@ -13,6 +13,8 @@ mod hotkey;
 #[cfg(windows)]
 mod ime;
 #[cfg(windows)]
+mod updater;
+#[cfg(windows)]
 mod window;
 
 #[cfg(windows)]

@@ -7,8 +7,8 @@
 <key>CFBundleDisplayName</key><string>QuillDock</string>
 <key>CFBundleExecutable</key><string>QuillDock</string>
 <key>CFBundleIdentifier</key><string>local.quilldock.editor</string>
-<key>CFBundleVersion</key><string>4</string>
-<key>CFBundleShortVersionString</key><string>2.0.0</string>
+<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleShortVersionString</key><string>2.1.0</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>QuillDock.icns</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
