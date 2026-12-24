@@ -24,6 +24,9 @@ SOURCES=(
 if [[ "$MODE" == --test ]]; then
     APP="$PWD/.build/QuillDockChecks.app"
     SOURCES+=(-D CHECKS mac/Checks.swift)
+    SWIFT_OPT_FLAGS=(-Onone)
+else
+    SWIFT_OPT_FLAGS=(-O -whole-module-optimization)
 fi
 if [[ "$MODE" != --build && "$MODE" != --test ]]; then
     pkill -fx "$APP/Contents/MacOS/QuillDock" 2>/dev/null || true
@@ -32,6 +35,9 @@ fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Base.lproj" "$APP/Contents/Resources/en.lproj" "$APP/Contents/Resources/zh-Hans.lproj"
 cp mac/Info.plist "$APP/Contents/"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APP/Contents/Info.plist"
+if [[ "$MODE" == --test ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier local.quilldock.checks" "$APP/Contents/Info.plist"
+fi
 cp mac/InfoPlist.strings "$APP/Contents/Resources/Base.lproj/"
 cp mac/InfoPlist.strings "$APP/Contents/Resources/en.lproj/"
 cp mac/InfoPlist.strings "$APP/Contents/Resources/zh-Hans.lproj/"
@@ -47,8 +53,25 @@ if [[ "$MODE" != --build ]]; then
     fi
 fi
 
-MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release -p quill-ffi --target "$RUST_TARGET"
 FFI_LIB="target/${RUST_TARGET}/release/libquill_ffi.a"
+NEED_FFI_BUILD=1
+if [[ -f "$FFI_LIB" ]]; then
+    if [[ "${REUSE_FFI:-0}" == "1" ]]; then
+        NEED_FFI_BUILD=0
+    elif [[ "$MODE" == --test ]] && [[ -z "$(find Cargo.toml Cargo.lock core ffi -newer "$FFI_LIB" -print -quit 2>/dev/null)" ]]; then
+        NEED_FFI_BUILD=0
+    fi
+fi
+if [[ "$NEED_FFI_BUILD" -eq 1 ]]; then
+    MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release -p quill-ffi --target "$RUST_TARGET"
+else
+    echo "Reusing up-to-date ${FFI_LIB}"
+fi
+
+OUT_BIN=".build/QuillDock-${TARGET_ARCH}"
+if [[ "$MODE" == --test ]]; then
+    OUT_BIN=".build/QuillDockChecks-${TARGET_ARCH}"
+fi
 
 mkdir -p .build/module-cache
 xcrun swiftc \
@@ -60,14 +83,16 @@ xcrun swiftc \
     -framework CoreGraphics \
     -framework Carbon \
     -swift-version 5 \
-    -O -whole-module-optimization \
+    "${SWIFT_OPT_FLAGS[@]}" \
     -target "${TARGET_ARCH}-apple-macosx13.0" \
     "${SOURCES[@]}" \
-    -o ".build/QuillDock-${TARGET_ARCH}"
+    -o "$OUT_BIN"
 
 BIN="$APP/Contents/MacOS/QuillDock"
-cp ".build/QuillDock-${TARGET_ARCH}" "$BIN"
-strip -x "$BIN" 2>/dev/null || true
+cp "$OUT_BIN" "$BIN"
+if [[ "$MODE" != --test ]]; then
+    strip -x "$BIN" 2>/dev/null || true
+fi
 codesign --force --sign - "$APP"
 
 case "$MODE" in
@@ -78,8 +103,6 @@ case "$MODE" in
     run) open -n "$APP" ;;
     --verify) open -n "$APP"; sleep 1; pgrep -x QuillDock ;;
     --test)
-        /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier local.quilldock.checks" "$APP/Contents/Info.plist"
-        codesign --force --sign - "$APP"
         export LOGFILE="$PWD/.build/checks.log"
         : > "$LOGFILE"
         open -W -n "$APP" --stdout "$LOGFILE" --stderr "$LOGFILE" --args --self-test "$PWD/.build"
