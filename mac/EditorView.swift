@@ -399,6 +399,9 @@ final class EditorView: NSView {
         let (cx, row) = layoutCache.position(cached: cached, utf16Col: caret.col)
         let caretX = textInset.width + cx
         let rowY = topY + CGFloat(row) * fonts.lineHeight
+        let barW: CGFloat = caret.primary ? 2.0 : 1.5
+        var caretDrawX = caretX
+        var showCaret = true
 
         if let comp = caret.comp, !comp.isEmpty {
           let attr = NSAttributedString(
@@ -410,16 +413,36 @@ final class EditorView: NSView {
               .underlineColor: theme.accent,
             ])
           let size = attr.size()
-          let bgRect = NSRect(x: caretX, y: rowY + 1, width: size.width + 2, height: fonts.lineHeight - 2)
+          let compUtf16Len = comp.utf16.count
+          let selStart = max(0, min(caret.sel.location, compUtf16Len))
+          let selEnd = max(selStart, min(caret.sel.location + caret.sel.length, compUtf16Len))
+          let compLine = CTLineCreateWithAttributedString(attr)
+          let selStartX = CTLineGetOffsetForStringIndex(compLine, selStart, nil)
+
+          let bgRect = NSRect(x: caretX, y: rowY + 1, width: size.width + barW + 2, height: fonts.lineHeight - 2)
           theme.background.withAlphaComponent(0.95).setFill()
           bgRect.fill()
+
+          if selEnd > selStart {
+            let selEndX = CTLineGetOffsetForStringIndex(compLine, selEnd, nil)
+            theme.selectionBg.setFill()
+            NSRect(
+              x: caretX + 1 + selStartX,
+              y: rowY + 1,
+              width: max(2, selEndX - selStartX),
+              height: fonts.lineHeight - 2
+            ).fill()
+            showCaret = false
+          } else {
+            caretDrawX = caretX + 1 + selStartX
+          }
+
           attr.draw(at: NSPoint(x: caretX + 1, y: rowY + (fonts.lineHeight - size.height) * 0.5))
         }
 
-        if drawCarets {
+        if drawCarets && showCaret {
           theme.accent.setFill()
-          let barW: CGFloat = caret.primary ? 2.0 : 1.5
-          NSRect(x: caretX, y: rowY + 2, width: barW, height: fonts.lineHeight - 4).fill()
+          NSRect(x: caretDrawX, y: rowY + 2, width: barW, height: fonts.lineHeight - 4).fill()
         }
       }
     }

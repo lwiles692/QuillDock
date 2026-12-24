@@ -5,7 +5,7 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow,
     ImmSetCompositionWindow, CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM,
-    GCS_COMPSTR, GCS_RESULTSTR,
+    GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR,
 };
 
 /// Positions both the IME composition box and candidate window right below the primary caret.
@@ -67,7 +67,7 @@ pub fn handle_imm_composition(hwnd: HWND, lparam: isize, editor: &mut Editor) ->
             editor.ime_commit(&text);
             handled = true;
         }
-    } else if flags & GCS_COMPSTR.0 != 0 {
+    } else if flags & (GCS_COMPSTR.0 | GCS_CURSORPOS.0) != 0 {
         let byte_len = unsafe { ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0) };
         if byte_len >= 0 {
             let mut buf = vec![0u16; (byte_len as usize / 2) + 1];
@@ -82,7 +82,15 @@ pub fn handle_imm_composition(hwnd: HWND, lparam: isize, editor: &mut Editor) ->
                 }
             }
             let slice = &buf[..(byte_len as usize / 2)];
-            editor.ime_set_marked_utf16(slice, slice.len(), 0);
+            let cursor_pos = {
+                let raw = unsafe { ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0) };
+                if raw >= 0 {
+                    (raw as usize).min(slice.len())
+                } else {
+                    slice.len()
+                }
+            };
+            editor.ime_set_marked_utf16(slice, cursor_pos, 0);
             handled = true;
         }
     }

@@ -485,6 +485,8 @@ impl EditorRenderer {
                     let _ = layout.HitTestTextPosition(caret.utf16_col, false, &mut x, &mut y, &mut hm);
                     let cx = origin.x + x;
                     let cy = origin.y + y;
+                    let mut caret_x = cx;
+                    let mut show_caret = true;
 
                     if let (Some(ref comp), Some(fmt)) = (&caret.composition_text, &self.prose_format) {
                         let cu: Vec<u16> = comp.encode_utf16().collect();
@@ -497,6 +499,35 @@ impl EditorRenderer {
                                         length: cu.len() as u32,
                                     },
                                 );
+                                let sel_start = caret.composition_sel_utf16.start.min(cu.len()) as u32;
+                                let sel_end = caret
+                                    .composition_sel_utf16
+                                    .end
+                                    .min(cu.len())
+                                    .max(sel_start as usize) as u32;
+                                if sel_end > sel_start {
+                                    if let Some(ref brush) = sel_brush {
+                                        self.fill_range(
+                                            &rt,
+                                            &comp_layout,
+                                            D2D_POINT_2F { x: cx, y: cy },
+                                            sel_start,
+                                            sel_end - sel_start,
+                                            brush,
+                                        );
+                                    }
+                                    show_caret = false;
+                                } else {
+                                    let mut comp_x = 0.0f32;
+                                    let mut comp_y = 0.0f32;
+                                    let mut comp_hm = DWRITE_HIT_TEST_METRICS::default();
+                                    if comp_layout
+                                        .HitTestTextPosition(sel_start, false, &mut comp_x, &mut comp_y, &mut comp_hm)
+                                        .is_ok()
+                                    {
+                                        caret_x = cx + comp_x;
+                                    }
+                                }
                                 rt.DrawTextLayout(
                                     D2D_POINT_2F { x: cx, y: cy },
                                     &comp_layout,
@@ -507,13 +538,13 @@ impl EditorRenderer {
                         }
                     }
 
-                    if focused && self.caret_visible {
+                    if focused && self.caret_visible && show_caret {
                         if let Some(ref brush) = accent_brush {
                             let bar_w = if caret.is_primary { 2.0 } else { 1.5 } * self.scale();
                             let bar = D2D_RECT_F {
-                                left: cx,
+                                left: caret_x,
                                 top: cy + 2.0,
-                                right: cx + bar_w,
+                                right: caret_x + bar_w,
                                 bottom: cy + self.line_height - 2.0,
                             };
                             rt.FillRectangle(&bar, brush);

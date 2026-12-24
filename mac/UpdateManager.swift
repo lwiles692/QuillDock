@@ -99,7 +99,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
   override init() {
     self.currentVersion =
       (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
-      .trimmingCharacters(in: .whitespacesAndNewlines) ?? "2.1.0"
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? "2.1.1"
     #if arch(arm64)
       self.target = UInt8(QD_UPDATE_TARGET_MAC_ARM64)
     #else
