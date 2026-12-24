@@ -39,7 +39,7 @@ jobs:
 
   macos:
     name: macOS (Apple Silicon)
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v6
