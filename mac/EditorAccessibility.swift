@@ -7,9 +7,8 @@ extension EditorView {
   override func accessibilityValue() -> Any? { exportAllString() }
 
   override func setAccessibilityValue(_ value: Any?) {
-    guard let s = value as? String else { return }
-    let bytes = Array(s.utf8)
-    let dirty = bytes.withUnsafeBufferPointer { buf in
+    guard var s = value as? String else { return }
+    let dirty = s.withUTF8 { buf in
       qd_editor_set_text_utf8(
         core, UnsafeRawPointer(buf.baseAddress)?.assumingMemoryBound(to: CChar.self), buf.count)
     }

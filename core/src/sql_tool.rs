@@ -1,8 +1,10 @@
-//! Deterministic, lossless SQL formatter and minifier.
+//! Deterministic, lossless, zero-token-allocation SQL formatter and minifier.
 //! Preserves string literals, quoted identifiers, comments, numbers, and identifier casing.
 
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 const INDENT_SPACES: usize = 2;
+const LF_INDENT_TABLE: &str = "\n                                                                                                                                ";
+const SPACES_TABLE: &str = "                                                                                                                                ";
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,98 +37,160 @@ enum TokKind {
     Operator,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct Token<'a> {
     kind: TokKind,
     text: &'a str,
-    upper: Option<String>,
+    upper: Option<&'static str>,
+}
+
+/// Zero-allocation stack uppercase helper for short ASCII words (all SQL keywords <= 10 bytes).
+#[inline]
+fn stack_upper<'b>(word: &str, buf: &'b mut [u8; 16]) -> Option<&'b str> {
+    let bytes = word.as_bytes();
+    if bytes.is_empty() || bytes.len() > 16 || !word.is_ascii() {
+        return None;
+    }
+    for (dst, &src) in buf.iter_mut().zip(bytes.iter()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    // SAFETY: input was verified ASCII, so uppercased bytes are valid UTF-8.
+    Some(unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) })
+}
+
+#[inline]
+fn lookup_sql_keyword(up: &str) -> Option<&'static str> {
+    match up {
+        "ALL" => Some("ALL"),
+        "ALTER" => Some("ALTER"),
+        "AND" => Some("AND"),
+        "AS" => Some("AS"),
+        "ASC" => Some("ASC"),
+        "BEGIN" => Some("BEGIN"),
+        "BETWEEN" => Some("BETWEEN"),
+        "BY" => Some("BY"),
+        "CASE" => Some("CASE"),
+        "COMMIT" => Some("COMMIT"),
+        "CONSTRAINT" => Some("CONSTRAINT"),
+        "CREATE" => Some("CREATE"),
+        "CROSS" => Some("CROSS"),
+        "DEFAULT" => Some("DEFAULT"),
+        "DELETE" => Some("DELETE"),
+        "DESC" => Some("DESC"),
+        "DISTINCT" => Some("DISTINCT"),
+        "DROP" => Some("DROP"),
+        "ELSE" => Some("ELSE"),
+        "END" => Some("END"),
+        "EXCEPT" => Some("EXCEPT"),
+        "EXISTS" => Some("EXISTS"),
+        "EXPLAIN" => Some("EXPLAIN"),
+        "FALSE" => Some("FALSE"),
+        "FOREIGN" => Some("FOREIGN"),
+        "FROM" => Some("FROM"),
+        "FULL" => Some("FULL"),
+        "GROUP" => Some("GROUP"),
+        "HAVING" => Some("HAVING"),
+        "IF" => Some("IF"),
+        "ILIKE" => Some("ILIKE"),
+        "IN" => Some("IN"),
+        "INNER" => Some("INNER"),
+        "INSERT" => Some("INSERT"),
+        "INTERSECT" => Some("INTERSECT"),
+        "INTO" => Some("INTO"),
+        "IS" => Some("IS"),
+        "JOIN" => Some("JOIN"),
+        "LEFT" => Some("LEFT"),
+        "LIKE" => Some("LIKE"),
+        "LIMIT" => Some("LIMIT"),
+        "NATURAL" => Some("NATURAL"),
+        "NOT" => Some("NOT"),
+        "NULL" => Some("NULL"),
+        "OFFSET" => Some("OFFSET"),
+        "ON" => Some("ON"),
+        "OR" => Some("OR"),
+        "ORDER" => Some("ORDER"),
+        "OUTER" => Some("OUTER"),
+        "OVER" => Some("OVER"),
+        "PARTITION" => Some("PARTITION"),
+        "PRIMARY" => Some("PRIMARY"),
+        "REFERENCES" => Some("REFERENCES"),
+        "RETURNING" => Some("RETURNING"),
+        "RIGHT" => Some("RIGHT"),
+        "ROLLBACK" => Some("ROLLBACK"),
+        "SELECT" => Some("SELECT"),
+        "SET" => Some("SET"),
+        "TABLE" => Some("TABLE"),
+        "THEN" => Some("THEN"),
+        "TRUE" => Some("TRUE"),
+        "UNION" => Some("UNION"),
+        "UNIQUE" => Some("UNIQUE"),
+        "UPDATE" => Some("UPDATE"),
+        "USING" => Some("USING"),
+        "VALUES" => Some("VALUES"),
+        "WHEN" => Some("WHEN"),
+        "WHERE" => Some("WHERE"),
+        "WINDOW" => Some("WINDOW"),
+        "WITH" => Some("WITH"),
+        _ => None,
+    }
+}
+
+#[inline]
+fn lookup_sql_function(up: &str) -> Option<&'static str> {
+    match up {
+        "AVG" => Some("AVG"),
+        "CAST" => Some("CAST"),
+        "COALESCE" => Some("COALESCE"),
+        "COUNT" => Some("COUNT"),
+        "MAX" => Some("MAX"),
+        "MIN" => Some("MIN"),
+        "SUM" => Some("SUM"),
+        _ => None,
+    }
 }
 
 fn tokenize(src: &str) -> Vec<Token<'_>> {
     let bytes = src.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity(n / 4 + 8);
+    let mut up_buf = [0u8; 16];
 
     while i < n {
         let b = bytes[i];
-        // Skip whitespace
+        // Skip whitespace in tight loop
         if b.is_ascii_whitespace() {
             i += 1;
-            continue;
-        }
-        // Line comment: -- ...
-        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
-            let start = i;
-            i += 2;
-            while i < n && bytes[i] != b'\n' {
+            while i < n && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            let text = src[start..i].trim_end_matches('\r');
+            continue;
+        }
+        // Fast ASCII word path (identifiers / keywords — >95% of SQL tokens!)
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = i;
+            i += 1;
+            while i < n {
+                let nb = bytes[i];
+                if nb.is_ascii_alphanumeric() || nb == b'_' || nb == b'$' {
+                    i += 1;
+                } else if nb >= 0x80 {
+                    let next = src[i..].chars().next().unwrap();
+                    if next.is_alphanumeric() {
+                        i += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let text = &src[start..i];
+            let upper = stack_upper(text, &mut up_buf).and_then(lookup_sql_keyword);
             tokens.push(Token {
-                kind: TokKind::LineComment,
+                kind: TokKind::Word,
                 text,
-                upper: None,
-            });
-            continue;
-        }
-        // Block comment: /* ... */
-        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = if i + 1 < n { i + 2 } else { n };
-            tokens.push(Token {
-                kind: TokKind::BlockComment,
-                text: &src[start..i],
-                upper: None,
-            });
-            continue;
-        }
-        // Single-quoted string literal (handles '' escape)
-        if b == b'\'' {
-            let start = i;
-            i += 1;
-            while i < n {
-                if bytes[i] == b'\'' {
-                    i += 1;
-                    if i < n && bytes[i] == b'\'' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            tokens.push(Token {
-                kind: TokKind::String,
-                text: &src[start..i],
-                upper: None,
-            });
-            continue;
-        }
-        // Quoted identifier: "..." or `...`
-        if b == b'"' || b == b'`' {
-            let q = b;
-            let start = i;
-            i += 1;
-            while i < n {
-                if bytes[i] == q {
-                    i += 1;
-                    if i < n && bytes[i] == q {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            tokens.push(Token {
-                kind: TokKind::QuotedIdent,
-                text: &src[start..i],
-                upper: None,
+                upper,
             });
             continue;
         }
@@ -162,6 +226,7 @@ fn tokenize(src: &str) -> Vec<Token<'_>> {
         // Numbers
         if b.is_ascii_digit() {
             let start = i;
+            i += 1;
             while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
@@ -171,7 +236,7 @@ fn tokenize(src: &str) -> Vec<Token<'_>> {
                     j += 1;
                 }
                 if j < n && bytes[j].is_ascii_digit() {
-                    i = j;
+                    i = j + 1;
                     while i < n && bytes[i].is_ascii_digit() {
                         i += 1;
                     }
@@ -184,33 +249,117 @@ fn tokenize(src: &str) -> Vec<Token<'_>> {
             });
             continue;
         }
-        // Words (ASCII identifiers / keywords / Unicode identifiers)
-        let ch = src[i..].chars().next().unwrap();
-        if ch.is_alphabetic() || ch == '_' || ch == '$' {
+        // Single-quoted string literal (handles '' escape)
+        if b == b'\'' {
             let start = i;
-            i += ch.len_utf8();
-            while i < n {
-                let next = src[i..].chars().next().unwrap();
-                if next.is_alphanumeric() || next == '_' || next == '$' {
-                    i += next.len_utf8();
-                } else {
-                    break;
+            i += 1;
+            let mut closed = false;
+            while let Some(rel) = memchr::memchr(b'\'', &bytes[i..]) {
+                i += rel + 1;
+                if i < n && bytes[i] == b'\'' {
+                    i += 1;
+                    continue;
                 }
+                closed = true;
+                break;
             }
-            let text = &src[start..i];
-            let upper = if text.is_ascii() && is_sql_keyword(&text.to_ascii_uppercase()) {
-                Some(text.to_ascii_uppercase())
-            } else {
-                None
-            };
+            if !closed {
+                i = n;
+            }
             tokens.push(Token {
-                kind: TokKind::Word,
-                text,
-                upper,
+                kind: TokKind::String,
+                text: &src[start..i],
+                upper: None,
             });
             continue;
         }
-        // Multi-char operators: <=, >=, <>, !=, ||, ::, ->, ->>
+        // Quoted identifier: "..." or `...`
+        if b == b'"' || b == b'`' {
+            let q = b;
+            let start = i;
+            i += 1;
+            let mut closed = false;
+            while let Some(rel) = memchr::memchr(q, &bytes[i..]) {
+                i += rel + 1;
+                if i < n && bytes[i] == q {
+                    i += 1;
+                    continue;
+                }
+                closed = true;
+                break;
+            }
+            if !closed {
+                i = n;
+            }
+            tokens.push(Token {
+                kind: TokKind::QuotedIdent,
+                text: &src[start..i],
+                upper: None,
+            });
+            continue;
+        }
+        // Line comment: -- ...
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            let start = i;
+            i += 2;
+            match memchr::memchr(b'\n', &bytes[i..]) {
+                Some(rel) => i += rel,
+                None => i = n,
+            }
+            let text = src[start..i].trim_end_matches('\r');
+            tokens.push(Token {
+                kind: TokKind::LineComment,
+                text,
+                upper: None,
+            });
+            continue;
+        }
+        // Block comment: /* ... */
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < n { i + 2 } else { n };
+            tokens.push(Token {
+                kind: TokKind::BlockComment,
+                text: &src[start..i],
+                upper: None,
+            });
+            continue;
+        }
+        // Non-ASCII Unicode words
+        if b >= 0x80 {
+            let ch = src[i..].chars().next().unwrap();
+            if ch.is_alphabetic() {
+                let start = i;
+                i += ch.len_utf8();
+                while i < n {
+                    let next = src[i..].chars().next().unwrap();
+                    if next.is_alphanumeric() || next == '_' || next == '$' {
+                        i += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(Token {
+                    kind: TokKind::Word,
+                    text: &src[start..i],
+                    upper: None,
+                });
+                continue;
+            }
+            let start = i;
+            i += ch.len_utf8();
+            tokens.push(Token {
+                kind: TokKind::Operator,
+                text: &src[start..i],
+                upper: None,
+            });
+            continue;
+        }
+        // Multi-char ASCII operators: <=, >=, <>, !=, ||, ::, ->, ->>
         let start = i;
         if i + 1 < n {
             let pair = &bytes[i..i + 2];
@@ -233,7 +382,7 @@ fn tokenize(src: &str) -> Vec<Token<'_>> {
                 continue;
             }
         }
-        i += ch.len_utf8();
+        i += 1;
         tokens.push(Token {
             kind: TokKind::Operator,
             text: &src[start..i],
@@ -244,81 +393,67 @@ fn tokenize(src: &str) -> Vec<Token<'_>> {
     tokens
 }
 
-fn is_sql_keyword(w: &str) -> bool {
-    matches!(
-        w,
-        "ALL" | "ALTER" | "AND" | "AS" | "ASC" | "BEGIN" | "BETWEEN" | "BY" | "CASE" | "COMMIT"
-            | "CONSTRAINT" | "CREATE" | "CROSS" | "DEFAULT" | "DELETE" | "DESC" | "DISTINCT"
-            | "DROP" | "ELSE" | "END" | "EXCEPT" | "EXISTS" | "EXPLAIN" | "FALSE" | "FOREIGN"
-            | "FROM" | "FULL" | "GROUP" | "HAVING" | "IF" | "ILIKE" | "IN" | "INNER" | "INSERT"
-            | "INTERSECT" | "INTO" | "IS" | "JOIN" | "LEFT" | "LIKE" | "LIMIT" | "NATURAL"
-            | "NOT" | "NULL" | "OFFSET" | "ON" | "OR" | "ORDER" | "OUTER" | "OVER"
-            | "PARTITION" | "PRIMARY" | "REFERENCES" | "RETURNING" | "RIGHT" | "ROLLBACK"
-            | "SELECT" | "SET" | "TABLE" | "THEN" | "TRUE" | "UNION" | "UNIQUE" | "UPDATE"
-            | "USING" | "VALUES" | "WHEN" | "WHERE" | "WINDOW" | "WITH"
-    )
-}
-
-fn is_sql_function(w: &str) -> bool {
-    matches!(w, "AVG" | "CAST" | "COALESCE" | "COUNT" | "MAX" | "MIN" | "SUM")
-}
-
-/// Note: `SqlOp::Compact` intentionally preserves original keyword casing, while
-/// `SqlOp::Pretty` uppercases keywords contextually. Unqualified column names that
-/// match reserved clause words (e.g. `select order from t`) are an intentional
-/// heuristic boundary unless qualified (`t.order`) or aliased (`AS order`).
-fn should_uppercase_token(tokens: &[Token<'_>], i: usize) -> Option<String> {
-    let tok = &tokens[i];
-    if tok.kind != TokKind::Word || !tok.text.is_ascii() {
-        return None;
-    }
-    // Never uppercase qualified member names (e.g. `u.from`, `t.key`, `t.order`).
-    if i > 0 && tokens[i - 1].kind == TokKind::Dot {
-        return None;
-    }
-    // Never uppercase alias identifiers right after `AS` (e.g. `SELECT x AS key`).
-    if i > 0 && word_upper(&tokens[i - 1]) == Some("AS") {
-        return None;
-    }
-    let up = tok.text.to_ascii_uppercase();
-    // Functions uppercase only when immediately followed by `(`.
-    if is_sql_function(&up) {
-        return if tokens.get(i + 1).is_some_and(|t| t.kind == TokKind::LParen) {
-            Some(up)
-        } else {
-            None
-        };
-    }
-    // Context-sensitive DDL words (e.g. `PRIMARY KEY`, `CREATE INDEX`).
-    if up == "KEY" {
-        return if i > 0 && matches!(word_upper(&tokens[i - 1]), Some("PRIMARY" | "FOREIGN")) {
-            Some(up)
-        } else {
-            None
-        };
-    }
-    if matches!(up.as_str(), "INDEX" | "VIEW" | "DATABASE") {
-        return if i > 0 && matches!(word_upper(&tokens[i - 1]), Some("CREATE" | "ALTER" | "DROP")) {
-            Some(up)
-        } else {
-            None
-        };
-    }
-    tok.upper.clone()
-}
-
-fn word_upper<'a>(tok: &'a Token<'a>) -> Option<&'a str> {
+#[inline]
+fn word_upper<'a>(tok: &Token<'a>) -> Option<&'static str> {
     if tok.kind == TokKind::Word {
-        tok.upper.as_deref()
+        tok.upper
     } else {
         None
     }
 }
 
+/// Zero-allocation contextual keyword uppercasing.
+#[inline]
+fn should_uppercase_token(tokens: &[Token<'_>], i: usize) -> Option<&'static str> {
+    let tok = &tokens[i];
+    if tok.kind != TokKind::Word || !tok.text.is_ascii() {
+        return None;
+    }
+    if i > 0 && tokens[i - 1].kind == TokKind::Dot {
+        return None;
+    }
+    if i > 0 && word_upper(&tokens[i - 1]) == Some("AS") {
+        return None;
+    }
+    if let Some(kw) = tok.upper {
+        return Some(kw);
+    }
+    let mut up_buf = [0u8; 16];
+    let up = stack_upper(tok.text, &mut up_buf)?;
+    if let Some(fn_kw) = lookup_sql_function(up) {
+        return if tokens.get(i + 1).is_some_and(|t| t.kind == TokKind::LParen) {
+            Some(fn_kw)
+        } else {
+            None
+        };
+    }
+    if up == "KEY" {
+        return if i > 0 && matches!(word_upper(&tokens[i - 1]), Some("PRIMARY" | "FOREIGN")) {
+            Some("KEY")
+        } else {
+            None
+        };
+    }
+    match up {
+        "INDEX" if i > 0 && matches!(word_upper(&tokens[i - 1]), Some("CREATE" | "ALTER" | "DROP")) => {
+            Some("INDEX")
+        }
+        "VIEW" if i > 0 && matches!(word_upper(&tokens[i - 1]), Some("CREATE" | "ALTER" | "DROP")) => {
+            Some("VIEW")
+        }
+        "DATABASE"
+            if i > 0 && matches!(word_upper(&tokens[i - 1]), Some("CREATE" | "ALTER" | "DROP")) =>
+        {
+            Some("DATABASE")
+        }
+        _ => None,
+    }
+}
+
 /// Checks if tokens starting at `i` form a compound top-level clause keyword.
 /// Returns `(consumed_token_count, is_list_clause, is_cond_clause)`.
+#[inline]
 fn match_clause(tokens: &[Token<'_>], i: usize) -> Option<(usize, bool, bool)> {
-    // Never treat qualified names (`t.from`) or alias identifiers (`AS order`) as clauses.
     if i > 0 && (tokens[i - 1].kind == TokKind::Dot || word_upper(&tokens[i - 1]) == Some("AS")) {
         return None;
     }
@@ -326,11 +461,9 @@ fn match_clause(tokens: &[Token<'_>], i: usize) -> Option<(usize, bool, bool)> {
     let w1 = tokens.get(i + 1).and_then(word_upper);
     let w2 = tokens.get(i + 2).and_then(word_upper);
 
-    // 3-word clauses
     if matches!((w0, w1, w2), ("LEFT" | "RIGHT" | "FULL", Some("OUTER"), Some("JOIN"))) {
         return Some((3, false, false));
     }
-    // 2-word clauses
     match (w0, w1) {
         ("LEFT" | "RIGHT" | "INNER" | "FULL" | "CROSS" | "NATURAL", Some("JOIN")) => {
             return Some((2, false, false));
@@ -342,7 +475,6 @@ fn match_clause(tokens: &[Token<'_>], i: usize) -> Option<(usize, bool, bool)> {
         ("CREATE" | "ALTER" | "DROP", Some("TABLE")) => return Some((2, false, false)),
         _ => {}
     }
-    // 1-word clauses
     match w0 {
         "SELECT" => Some((1, true, false)),
         "SET" => Some((1, true, false)),
@@ -353,6 +485,7 @@ fn match_clause(tokens: &[Token<'_>], i: usize) -> Option<(usize, bool, bool)> {
     }
 }
 
+#[inline(always)]
 fn push_checked(out: &mut String, s: &str) -> bool {
     if s.len() > MAX_OUTPUT.saturating_sub(out.len()) {
         return false;
@@ -361,34 +494,49 @@ fn push_checked(out: &mut String, s: &str) -> bool {
     true
 }
 
+#[inline(always)]
 fn push_indent(out: &mut String, depth: usize) -> bool {
-    let n = depth.saturating_mul(INDENT_SPACES);
+    let mut n = depth.saturating_mul(INDENT_SPACES);
     if n > MAX_OUTPUT.saturating_sub(out.len()) {
         return false;
     }
-    for _ in 0..n {
-        out.push(' ');
+    while n > 0 {
+        let chunk = n.min(SPACES_TABLE.len());
+        out.push_str(&SPACES_TABLE[..chunk]);
+        n -= chunk;
     }
     true
 }
 
+#[inline(always)]
 fn push_newline_indent(out: &mut String, depth: usize) -> bool {
     while out.ends_with(' ') {
         out.pop();
     }
-    if !out.is_empty() && !out.ends_with('\n') && !push_checked(out, "\n") {
-        return false;
+    let spaces = depth.saturating_mul(INDENT_SPACES);
+    if !out.is_empty() && !out.ends_with('\n') {
+        if spaces <= 128 {
+            let total = 1 + spaces;
+            if total > MAX_OUTPUT.saturating_sub(out.len()) {
+                return false;
+            }
+            out.push_str(&LF_INDENT_TABLE[..total]);
+            return true;
+        }
+        if !push_checked(out, "\n") {
+            return false;
+        }
     }
     push_indent(out, depth)
 }
 
+#[inline]
 fn needs_space_between(prev: Option<&Token<'_>>, cur: &Token<'_>) -> bool {
     let Some(p) = prev else { return false };
     match (p.kind, cur.kind) {
         (TokKind::LParen, _) | (_, TokKind::RParen) => false,
         (_, TokKind::Comma) | (_, TokKind::Semicolon) => false,
         (TokKind::Dot, _) | (_, TokKind::Dot) => false,
-        // Function call `COUNT(` or `COALESCE(` stays tight (keywords like `IN (`, `AND (` get a space).
         (TokKind::Word, TokKind::LParen) => {
             matches!(
                 word_upper(p),
@@ -404,14 +552,14 @@ fn needs_space_between(prev: Option<&Token<'_>>, cur: &Token<'_>) -> bool {
     }
 }
 
-fn format_pretty(tokens: &[Token<'_>]) -> Result<String, ()> {
+fn format_pretty(tokens: &[Token<'_>], cap_hint: usize) -> Result<String, ()> {
     #[derive(Clone, Copy)]
     struct ParenFrame {
         is_subquery: bool,
         base_indent: usize,
     }
 
-    let mut out = String::new();
+    let mut out = String::with_capacity((cap_hint + (cap_hint >> 2) + 32).min(MAX_OUTPUT));
     let mut paren_stack: Vec<ParenFrame> = Vec::new();
     let mut query_indent: usize = 0;
     let mut in_list_clause = false;
@@ -422,8 +570,7 @@ fn format_pretty(tokens: &[Token<'_>]) -> Result<String, ()> {
     let mut i = 0usize;
 
     let emit_tok = |out: &mut String, idx: usize| -> Result<(), ()> {
-        let up = should_uppercase_token(tokens, idx);
-        let s = up.as_deref().unwrap_or(tokens[idx].text);
+        let s = should_uppercase_token(tokens, idx).unwrap_or(tokens[idx].text);
         if push_checked(out, s) {
             Ok(())
         } else {
@@ -433,8 +580,6 @@ fn format_pretty(tokens: &[Token<'_>]) -> Result<String, ()> {
 
     while i < tokens.len() {
         let tok = &tokens[i];
-
-        // Inside a non-subquery paren group (e.g. function call args), keep inline unless a subquery starts.
         let in_expr_paren = paren_stack.last().is_some_and(|f| !f.is_subquery);
 
         if tok.kind == TokKind::Semicolon {
@@ -449,7 +594,6 @@ fn format_pretty(tokens: &[Token<'_>]) -> Result<String, ()> {
             prev = Some(tok);
             i += 1;
             if i < tokens.len() {
-                // Keep trailing same-line comment attached if present.
                 if tokens[i].kind != TokKind::LineComment {
                     if !push_checked(&mut out, "\n\n") {
                         return Err(());
@@ -468,7 +612,10 @@ fn format_pretty(tokens: &[Token<'_>]) -> Result<String, ()> {
             }
             emit_tok(&mut out, i)?;
             if i + 1 < tokens.len() {
-                if !push_newline_indent(&mut out, query_indent + usize::from(in_list_clause || in_cond_clause)) {
+                if !push_newline_indent(
+                    &mut out,
+                    query_indent + usize::from(in_list_clause || in_cond_clause),
+                ) {
                     return Err(());
                 }
                 at_line_start = true;
@@ -491,7 +638,6 @@ fn format_pretty(tokens: &[Token<'_>]) -> Result<String, ()> {
             continue;
         }
 
-        // Opening parenthesis: check if it starts a subquery `(SELECT ...` or `(WITH ...`
         if tok.kind == TokKind::LParen {
             let is_subquery = tokens
                 .get(i + 1)
@@ -545,7 +691,6 @@ fn format_pretty(tokens: &[Token<'_>]) -> Result<String, ()> {
             continue;
         }
 
-        // Top-level clause keywords (when not inside a function-call paren)
         if !in_expr_paren {
             if let Some((span, list_clause, cond_clause)) = match_clause(tokens, i) {
                 if !out.is_empty() && !at_line_start && !push_newline_indent(&mut out, query_indent)
@@ -568,7 +713,6 @@ fn format_pretty(tokens: &[Token<'_>]) -> Result<String, ()> {
             }
         }
 
-        // Break after commas in SELECT / SET list clauses
         if tok.kind == TokKind::Comma {
             if !push_checked(&mut out, ",") {
                 return Err(());
@@ -586,7 +730,6 @@ fn format_pretty(tokens: &[Token<'_>]) -> Result<String, ()> {
             continue;
         }
 
-        // Track BETWEEN ... AND ... so AND stays inline inside BETWEEN expressions.
         if !in_expr_paren && in_cond_clause {
             if let Some(w) = word_upper(tok) {
                 if w == "BETWEEN" {
@@ -618,8 +761,8 @@ fn format_pretty(tokens: &[Token<'_>]) -> Result<String, ()> {
     Ok(out)
 }
 
-fn format_compact(tokens: &[Token<'_>]) -> Result<String, ()> {
-    let mut out = String::new();
+fn format_compact(tokens: &[Token<'_>], cap_hint: usize) -> Result<String, ()> {
+    let mut out = String::with_capacity(cap_hint.min(MAX_OUTPUT));
     let mut prev: Option<&Token<'_>> = None;
     let mut at_line_start = true;
 
@@ -661,8 +804,8 @@ pub fn process_sql(input: &str, op: SqlOp) -> SqlOutcome {
         return SqlOutcome::Empty;
     }
     let res = match op {
-        SqlOp::Pretty => format_pretty(&tokens),
-        SqlOp::Compact => format_compact(&tokens),
+        SqlOp::Pretty => format_pretty(&tokens, input.len()),
+        SqlOp::Compact => format_compact(&tokens, input.len()),
     };
     match res {
         Err(()) => SqlOutcome::OutputTooLarge,

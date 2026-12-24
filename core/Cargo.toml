@@ -27,6 +27,7 @@ treesitter = [
 ropey.workspace = true
 unicode-segmentation.workspace = true
 streaming-iterator = { workspace = true, optional = true }
+memchr.workspace = true
 regex.workspace = true
 crc32fast.workspace = true
 

@@ -23,7 +23,7 @@ use quill_core::update::{
     is_newer_version, is_trusted_download_url, parse_github_release, parse_sha256sums,
     should_auto_check, verify_file_sha256, UpdateTarget,
 };
-use quill_core::viewport::{StyleRun, Utf16Range};
+use quill_core::viewport::{CaretOverlay, StyleRun, Utf16Range};
 
 pub type QdAsyncCallback = Option<extern "C" fn(ctx: *mut c_void)>;
 
@@ -31,8 +31,19 @@ struct SendCtx(*mut c_void);
 unsafe impl Send for SendCtx {}
 unsafe impl Sync for SendCtx {}
 
+#[derive(Default)]
+struct OverlayScratch {
+    selections: Vec<Utf16Range>,
+    raw_matches: Vec<(Utf16Range, bool)>,
+    matches: Vec<QdSearchMatch>,
+    raw_carets: Vec<CaretOverlay>,
+    comp_strings: Vec<String>,
+    carets: Vec<QdCaretView>,
+}
+
 pub struct QdEditor {
     inner: Editor,
+    overlay_scratch: OverlayScratch,
 }
 
 #[repr(C)]
@@ -78,6 +89,16 @@ struct OwnedLineData {
     search_matches: Vec<QdSearchMatch>,
     _comp_strings: Vec<String>,
     carets: Vec<QdCaretView>,
+}
+
+#[repr(C)]
+pub struct QdLineOverlays {
+    pub selections: *const Utf16Range,
+    pub selections_len: usize,
+    pub search_matches: *const QdSearchMatch,
+    pub search_matches_len: usize,
+    pub carets: *const QdCaretView,
+    pub carets_len: usize,
 }
 
 #[repr(C)]
@@ -202,6 +223,7 @@ pub unsafe extern "C" fn qd_editor_new(
     });
     Box::into_raw(Box::new(QdEditor {
         inner: Editor::new(draft_path, cb),
+        overlay_scratch: OverlayScratch::default(),
     }))
 }
 
@@ -231,6 +253,14 @@ pub unsafe extern "C" fn qd_editor_restored_from_crash(ed: *const QdEditor) -> b
         return false;
     }
     (*ed).inner.restored_from_crash
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qd_editor_is_draft_dirty(ed: *const QdEditor) -> bool {
+    if ed.is_null() {
+        return false;
+    }
+    (*ed).inner.is_draft_dirty()
 }
 
 #[no_mangle]
@@ -653,6 +683,108 @@ pub unsafe extern "C" fn qd_editor_virtual_utf16_slice_utf8(
         .ime
         .virtual_utf16_slice(&e.buffer, &e.selections, start_u16, end_u16);
     alloc_c_string(s, out_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qd_editor_line_version(
+    ed: *const QdEditor,
+    line_index: usize,
+) -> u64 {
+    if ed.is_null() {
+        return 0;
+    }
+    let e = &(*ed).inner;
+    if line_index >= e.line_count() {
+        return 0;
+    }
+    e.line_version(line_index)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qd_editor_line_overlays(
+    ed: *mut QdEditor,
+    line_index: usize,
+    out: *mut QdLineOverlays,
+) -> bool {
+    if ed.is_null() || out.is_null() {
+        return false;
+    }
+    let qd = &mut *ed;
+    if line_index >= qd.inner.line_count() {
+        *out = QdLineOverlays {
+            selections: ptr::null(),
+            selections_len: 0,
+            search_matches: ptr::null(),
+            search_matches_len: 0,
+            carets: ptr::null(),
+            carets_len: 0,
+        };
+        return false;
+    }
+    let sc = &mut qd.overlay_scratch;
+    qd.inner.line_overlays(
+        line_index,
+        &mut sc.selections,
+        &mut sc.raw_matches,
+        &mut sc.raw_carets,
+    );
+
+    sc.matches.clear();
+    for &(range, is_active) in &sc.raw_matches {
+        sc.matches.push(QdSearchMatch { range, is_active });
+    }
+
+    sc.comp_strings.clear();
+    sc.carets.clear();
+    for c in &sc.raw_carets {
+        if let Some(ref text) = c.composition_text {
+            sc.comp_strings.push(text.clone());
+        }
+    }
+    let mut comp_idx = 0usize;
+    for c in &sc.raw_carets {
+        let (ptr_c, len_c) = if c.composition_text.is_some() {
+            let s = &sc.comp_strings[comp_idx];
+            comp_idx += 1;
+            (s.as_ptr() as *const c_char, s.len() as u32)
+        } else {
+            (ptr::null(), 0)
+        };
+        sc.carets.push(QdCaretView {
+            utf16_col: c.utf16_col,
+            is_primary: c.is_primary,
+            _pad: [0; 3],
+            composition_utf8: ptr_c,
+            composition_len: len_c,
+            comp_sel_start_u16: c.composition_sel_utf16.start as u32,
+            comp_sel_len_u16: c
+                .composition_sel_utf16
+                .end
+                .saturating_sub(c.composition_sel_utf16.start) as u32,
+        });
+    }
+
+    *out = QdLineOverlays {
+        selections: if sc.selections.is_empty() {
+            ptr::null()
+        } else {
+            sc.selections.as_ptr()
+        },
+        selections_len: sc.selections.len(),
+        search_matches: if sc.matches.is_empty() {
+            ptr::null()
+        } else {
+            sc.matches.as_ptr()
+        },
+        search_matches_len: sc.matches.len(),
+        carets: if sc.carets.is_empty() {
+            ptr::null()
+        } else {
+            sc.carets.as_ptr()
+        },
+        carets_len: sc.carets.len(),
+    };
+    true
 }
 
 #[no_mangle]

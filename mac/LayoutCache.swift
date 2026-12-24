@@ -1,7 +1,8 @@
 import AppKit
 import CoreText
 
-/// Binary Indexed Tree (Fenwick Tree) for O(log N) prefix-sum line heights.
+/// Binary Indexed Tree (Fenwick Tree) for O(log N) prefix-sum line heights,
+/// supporting height-preserving resize across line insertions/deletions.
 final class HeightTree {
   private var tree: [CGFloat]
   private var values: [CGFloat]
@@ -12,13 +13,36 @@ final class HeightTree {
     self.count = max(1, count)
     self.values = [CGFloat](repeating: defaultValue, count: self.count)
     self.tree = [CGFloat](repeating: 0, count: self.count + 1)
-    for i in 1...self.count {
-      tree[i] += defaultValue
+    rebuildTreeFromValues()
+  }
+
+  private func rebuildTreeFromValues() {
+    for i in 0...count {
+      tree[i] = 0
+    }
+    for i in 1...count {
+      tree[i] += values[i - 1]
       let parent = i + (i & -i)
-      if parent <= self.count {
+      if parent <= count {
         tree[parent] += tree[i]
       }
     }
+  }
+
+  /// Resizes line count while preserving existing measured heights for `0..<min(old, new)`.
+  func resize(to newCount: Int, defaultValue: CGFloat) {
+    let target = max(1, newCount)
+    if target == count { return }
+    if target < count {
+      values.removeSubrange(target..<count)
+    } else {
+      values.append(contentsOf: repeatElement(defaultValue, count: target - count))
+    }
+    count = target
+    if tree.count != count + 1 {
+      tree = [CGFloat](repeating: 0, count: count + 1)
+    }
+    rebuildTreeFromValues()
   }
 
   func value(at index: Int) -> CGFloat {
@@ -75,19 +99,27 @@ struct WrappedLine {
 }
 
 struct CachedLineLayout {
+  let version: UInt64
+  let isMonoLine: Bool
   let wrapped: [WrappedLine]
+  let inlineCodeRuns: [QdUtf16Range]
+  let errorSquiggleRuns: [QdUtf16Range]
   let utf16Length: Int
   let width: CGFloat
   let height: CGFloat
 }
 
-/// Per-logical-line CoreText soft-wrap layout cache + Fenwick height tree.
+/// Content-versioned per-logical-line CoreText soft-wrap layout cache + Fenwick height tree.
+/// Preserves cached `CTLine`s across edits on other lines and even reuses `CTLine`s in O(1)
+/// via `versionPool` when lines shift vertically after inserting/deleting newlines!
 final class LayoutCache {
   private var cache: [Int: CachedLineLayout] = [:]
+  private var versionPool: [UInt64: CachedLineLayout] = [:]
   private(set) var heights: HeightTree
   private var wrapWidth: CGFloat = 600
   private var defaultLineHeight: CGFloat = 24
   private var lineCount: Int = 1
+  private let maxPoolEntries = 4096
 
   init() {
     self.heights = HeightTree(count: 1, defaultValue: 24)
@@ -99,16 +131,25 @@ final class LayoutCache {
     self.wrapWidth = max(40, wrapWidth)
     self.defaultLineHeight = max(12, defaultLineHeight)
     self.cache.removeAll(keepingCapacity: true)
+    self.versionPool.removeAll(keepingCapacity: true)
     self.heights = HeightTree(count: clampedCount, defaultValue: self.defaultLineHeight)
   }
 
-  func invalidateAll(lineCount: Int, defaultLineHeight: CGFloat) {
-    let clampedCount = max(1, lineCount)
-    if clampedCount != self.lineCount || abs(defaultLineHeight - self.defaultLineHeight) > 0.1 {
+  /// Incrementally syncs line count after text/style edits WITHOUT wiping valid cached `CTLine`s!
+  func syncLineCount(_ newLineCount: Int, defaultLineHeight: CGFloat) {
+    let clampedCount = max(1, newLineCount)
+    if abs(defaultLineHeight - self.defaultLineHeight) > 0.1 {
       reset(lineCount: clampedCount, wrapWidth: wrapWidth, defaultLineHeight: defaultLineHeight)
-    } else {
-      cache.removeAll(keepingCapacity: true)
+      return
     }
+    if clampedCount != self.lineCount {
+      self.lineCount = clampedCount
+      self.heights.resize(to: clampedCount, defaultValue: self.defaultLineHeight)
+    }
+  }
+
+  func invalidateAll(lineCount: Int, defaultLineHeight: CGFloat) {
+    reset(lineCount: lineCount, wrapWidth: wrapWidth, defaultLineHeight: defaultLineHeight)
   }
 
   func updateWrapWidth(_ newWidth: CGFloat) {
@@ -116,6 +157,7 @@ final class LayoutCache {
     if abs(w - wrapWidth) > 0.5 {
       wrapWidth = w
       cache.removeAll(keepingCapacity: true)
+      versionPool.removeAll(keepingCapacity: true)
     }
   }
 
@@ -131,33 +173,54 @@ final class LayoutCache {
     heights.line(atY: y)
   }
 
-  func layout(
+  /// Fast O(1) lookup by `(lineIndex, version)` with fallback to `versionPool` when lines shift!
+  func cachedLayout(lineIndex: Int, version: UInt64) -> CachedLineLayout? {
+    guard version != 0 else { return nil }
+    if let existing = cache[lineIndex],
+      existing.version == version,
+      abs(existing.width - wrapWidth) < 0.5
+    {
+      return existing
+    }
+    if let pooled = versionPool[version], abs(pooled.width - wrapWidth) < 0.5 {
+      cache[lineIndex] = pooled
+      heights.set(index: lineIndex, to: pooled.height)
+      return pooled
+    }
+    return nil
+  }
+
+  func buildAndStore(
     lineIndex: Int,
+    version: UInt64,
     text: String,
     isMonoLine: Bool,
-    runs: [QdStyleRun],
+    runs: UnsafeBufferPointer<QdStyleRun>,
     fonts: FontMetricsPair,
     theme: EditorTheme
   ) -> CachedLineLayout {
-    if let existing = cache[lineIndex], abs(existing.width - wrapWidth) < 0.5 {
-      return existing
+    if version != 0, let hit = cachedLayout(lineIndex: lineIndex, version: version) {
+      return hit
     }
 
     let utf16Len = text.utf16.count
+    let baseFont = isMonoLine ? fonts.mono : fonts.prose
     if utf16Len == 0 {
-      let emptyAttr = NSAttributedString(string: "", attributes: [.font: isMonoLine ? fonts.mono : fonts.prose])
+      let emptyAttr = NSAttributedString(string: "", attributes: [.font: baseFont])
       let ct = CTLineCreateWithAttributedString(emptyAttr)
       let layout = CachedLineLayout(
+        version: version,
+        isMonoLine: isMonoLine,
         wrapped: [WrappedLine(ctLine: ct, utf16Start: 0, utf16Length: 0)],
+        inlineCodeRuns: [],
+        errorSquiggleRuns: [],
         utf16Length: 0,
         width: wrapWidth,
         height: fonts.lineHeight)
-      cache[lineIndex] = layout
-      heights.set(index: lineIndex, to: layout.height)
+      store(lineIndex: lineIndex, layout: layout)
       return layout
     }
 
-    let baseFont = isMonoLine ? fonts.mono : fonts.prose
     let attr = NSMutableAttributedString(
       string: text,
       attributes: [
@@ -165,17 +228,32 @@ final class LayoutCache {
         .foregroundColor: theme.foreground,
       ])
 
+    var inlineCodeRuns: [QdUtf16Range] = []
+    var errorSquiggleRuns: [QdUtf16Range] = []
+
     for run in runs {
       let start = Int(run.start_utf16)
       let len = Int(run.len_utf16)
       guard start >= 0 && start + len <= utf16Len && len > 0 else { continue }
+      if (run.flags & UInt8(QD_RUN_INLINE_CODE_BG)) != 0 {
+        inlineCodeRuns.append(QdUtf16Range(start: run.start_utf16, len: run.len_utf16))
+      }
+      if (run.flags & UInt8(QD_RUN_ERROR_SQUIGGLE)) != 0 {
+        errorSquiggleRuns.append(QdUtf16Range(start: run.start_utf16, len: run.len_utf16))
+      }
+
       let range = NSRange(location: start, length: len)
       let styleIdx = Int(run.style_id)
-      if styleIdx >= 0 && styleIdx < theme.styleColors.count && styleIdx != Int(QD_STYLE_ERROR) {
+      if styleIdx > Int(QD_STYLE_TEXT)
+        && styleIdx < theme.styleColors.count
+        && styleIdx != Int(QD_STYLE_ERROR)
+      {
         attr.addAttribute(.foregroundColor, value: theme.styleColors[styleIdx], range: range)
       }
       if run.font_class == UInt8(QD_FONT_MONO) {
-        attr.addAttribute(.font, value: fonts.mono, range: range)
+        if !isMonoLine {
+          attr.addAttribute(.font, value: fonts.mono, range: range)
+        }
       } else if (run.flags & UInt8(QD_RUN_BOLD)) != 0 {
         attr.addAttribute(.font, value: fonts.proseBold, range: range)
       }
@@ -189,7 +267,6 @@ final class LayoutCache {
       if count <= 0 {
         count = 1
       }
-      // Avoid splitting UTF-16 surrogate pairs on forced character wrap.
       if cursor + count < utf16Len {
         let idx = text.utf16.index(text.utf16.startIndex, offsetBy: cursor + count - 1)
         let cu = text.utf16[idx]
@@ -204,13 +281,27 @@ final class LayoutCache {
 
     let totalH = CGFloat(max(1, wrapped.count)) * fonts.lineHeight
     let result = CachedLineLayout(
+      version: version,
+      isMonoLine: isMonoLine,
       wrapped: wrapped,
+      inlineCodeRuns: inlineCodeRuns,
+      errorSquiggleRuns: errorSquiggleRuns,
       utf16Length: utf16Len,
       width: wrapWidth,
       height: totalH)
-    cache[lineIndex] = result
-    heights.set(index: lineIndex, to: totalH)
+    store(lineIndex: lineIndex, layout: result)
     return result
+  }
+
+  private func store(lineIndex: Int, layout: CachedLineLayout) {
+    cache[lineIndex] = layout
+    heights.set(index: lineIndex, to: layout.height)
+    if layout.version != 0 {
+      if versionPool.count >= maxPoolEntries {
+        versionPool.removeAll(keepingCapacity: true)
+      }
+      versionPool[layout.version] = layout
+    }
   }
 
   func hitTest(
@@ -247,7 +338,7 @@ final class LayoutCache {
     return (offset, lastRow)
   }
 
-  /// Returns horizontal segments `(row, xStart, xEnd)` for `[startCol, startCol+lenCol)`.
+  /// Returns horizontal segments for `[startCol, startCol+lenCol)`.
   func rects(
     cached: CachedLineLayout,
     startCol: Int,
@@ -270,7 +361,9 @@ final class LayoutCache {
       let x1 = CTLineGetOffsetForStringIndex(wline.ctLine, b, nil)
       let minX = min(x0, x1)
       let width = max(2, abs(x1 - x0))
-      out.append(NSRect(x: originX + minX, y: topY + CGFloat(row) * lineHeight, width: width, height: lineHeight))
+      out.append(
+        NSRect(
+          x: originX + minX, y: topY + CGFloat(row) * lineHeight, width: width, height: lineHeight))
     }
     return out
   }

@@ -285,6 +285,7 @@ name = "quill-core"
 version = "2.1.2"
 dependencies = [
  "crc32fast",
+ "memchr",
  "proptest",
  "regex",
  "ropey",

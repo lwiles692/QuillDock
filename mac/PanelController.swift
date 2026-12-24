@@ -20,6 +20,7 @@ final class PanelController: NSObject, NSWindowDelegate {
   }
   private var statusFadeTimer: Timer?
   private var statusKind: StatusKind = .info
+  private var lastActionButtonActive: Bool?
   var onOpenUpdate: (() -> Void)?
   var pasteboard: NSPasteboard = .general {
     didSet { editorView.pasteboard = pasteboard }
@@ -196,6 +197,8 @@ final class PanelController: NSObject, NSWindowDelegate {
 
   func updateActionButton() {
     let active = !qd_editor_is_empty(editorView.core)
+    guard lastActionButtonActive != active else { return }
+    lastActionButtonActive = active
     copyButton.isEnabled = active
     copyButton.bezelColor = active ? NSColor(srgbRed: 0.29, green: 0.33, blue: 0.84, alpha: 1) : nil
     copyButton.attributedTitle = NSAttributedString(
@@ -452,14 +455,27 @@ final class PanelController: NSObject, NSWindowDelegate {
     NSApp.activate(ignoringOtherApps: true)
     panel.makeKeyAndOrderFront(nil)
     panel.makeFirstResponder(editorView)
+    editorView.setBlinkActive(true)
     editorView.resetCaretBlink()
     editorView.needsDisplay = true
   }
 
   func hide() {
+    editorView.setBlinkActive(false)
+    editorView.flushDraftNow()
     UserDefaults.standard.set(NSStringFromSize(panel.contentLayoutRect.size), forKey: "window_size_v2")
     panel.orderOut(nil)
     if NSApp.isActive { NSApp.hide(nil) }
+  }
+
+  func windowDidBecomeKey(_ notification: Notification) {
+    editorView.setBlinkActive(true)
+    editorView.setNeedsDisplay(editorView.caretInvalidationRect())
+  }
+
+  func windowDidResignKey(_ notification: Notification) {
+    editorView.setBlinkActive(false)
+    editorView.setNeedsDisplay(editorView.caretInvalidationRect())
   }
 
   func windowShouldClose(_ sender: NSWindow) -> Bool {

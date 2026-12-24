@@ -1,8 +1,11 @@
-//! Lossless two-pass JSON formatter, minifier, and validator.
+//! Lossless single-pass JSON formatter, minifier, and validator.
 //! Preserves key order, duplicate keys, raw numbers, and string escapes.
 
 const MAX_DEPTH: usize = 512;
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+const LF_INDENT_TABLE: &str = "\n                                                                                                                                ";
+const CRLF_INDENT_TABLE: &str = "\r\n                                                                                                                                ";
+const SPACES_TABLE: &str = "                                                                                                                                ";
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,24 +60,28 @@ struct Parser<'a> {
     pos: usize,
     op: JsonOp,
     crlf: bool,
-    out_len: usize,
-    out: Option<String>,
+    out: String,
     error: Option<JsonError>,
 }
 
 impl<'a> Parser<'a> {
-    fn new(input: &'a str, op: JsonOp, crlf: bool, out: Option<String>) -> Self {
+    fn new(input: &'a str, op: JsonOp, crlf: bool) -> Self {
+        let cap = match op {
+            JsonOp::Validate => 0,
+            JsonOp::Compact => input.len(),
+            JsonOp::Pretty => (input.len() + (input.len() >> 2) + 32).min(MAX_OUTPUT),
+        };
         Self {
             src: input.as_bytes(),
             pos: 0,
             op,
             crlf,
-            out_len: 0,
-            out,
+            out: String::with_capacity(cap),
             error: None,
         }
     }
 
+    #[cold]
     fn fail(&mut self, kind: JsonErrorKind) -> bool {
         let mut line = 1usize;
         let mut col = 1usize;
@@ -100,12 +107,12 @@ impl<'a> Parser<'a> {
         false
     }
 
-    #[inline]
+    #[inline(always)]
     fn peek(&self) -> Option<u8> {
         self.src.get(self.pos).copied()
     }
 
-    #[inline]
+    #[inline(always)]
     fn take(&mut self, b: u8) -> bool {
         if self.peek() == Some(b) {
             self.pos += 1;
@@ -115,71 +122,104 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(always)]
     fn spaces(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        let src = self.src;
+        let len = src.len();
+        while self.pos < len && matches!(src[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
             self.pos += 1;
         }
     }
 
+    #[inline(always)]
     fn emit_slice(&mut self, start: usize, end: usize) -> bool {
         if self.op == JsonOp::Validate {
             return true;
         }
         let n = end - start;
-        if n > MAX_OUTPUT.saturating_sub(self.out_len) {
+        if n > MAX_OUTPUT.saturating_sub(self.out.len()) {
             return self.fail(JsonErrorKind::OutputTooLarge);
         }
-        if let Some(ref mut out) = self.out {
-            // SAFETY: caller ensures start..end are valid UTF-8 token bounds from `&str`.
-            let seg = unsafe { std::str::from_utf8_unchecked(&self.src[start..end]) };
-            out.push_str(seg);
-        }
-        self.out_len += n;
+        // SAFETY: caller ensures start..end are valid UTF-8 token bounds from `&str`.
+        let seg = unsafe { std::str::from_utf8_unchecked(&self.src[start..end]) };
+        self.out.push_str(seg);
         true
     }
 
-    fn emit_spaces(&mut self, n: usize) -> bool {
+    #[inline(always)]
+    fn emit_byte(&mut self, ch: char) -> bool {
         if self.op == JsonOp::Validate {
             return true;
         }
-        if n > MAX_OUTPUT.saturating_sub(self.out_len) {
+        if 1 > MAX_OUTPUT.saturating_sub(self.out.len()) {
             return self.fail(JsonErrorKind::OutputTooLarge);
         }
-        if let Some(ref mut out) = self.out {
-            for _ in 0..n {
-                out.push(' ');
-            }
-        }
-        self.out_len += n;
+        self.out.push(ch);
         true
     }
 
+    #[inline(always)]
+    fn emit_spaces(&mut self, mut n: usize) -> bool {
+        if self.op == JsonOp::Validate || n == 0 {
+            return true;
+        }
+        if n > MAX_OUTPUT.saturating_sub(self.out.len()) {
+            return self.fail(JsonErrorKind::OutputTooLarge);
+        }
+        while n > 0 {
+            let chunk = n.min(SPACES_TABLE.len());
+            self.out.push_str(&SPACES_TABLE[..chunk]);
+            n -= chunk;
+        }
+        true
+    }
+
+    #[inline(always)]
     fn emit_newline(&mut self, depth: usize) -> bool {
         if self.op != JsonOp::Pretty {
             return true;
         }
+        let spaces = depth * 2;
+        if !self.crlf && spaces <= 128 {
+            let total = 1 + spaces;
+            if total > MAX_OUTPUT.saturating_sub(self.out.len()) {
+                return self.fail(JsonErrorKind::OutputTooLarge);
+            }
+            self.out.push_str(&LF_INDENT_TABLE[..total]);
+            return true;
+        }
+        if self.crlf && spaces <= 128 {
+            let total = 2 + spaces;
+            if total > MAX_OUTPUT.saturating_sub(self.out.len()) {
+                return self.fail(JsonErrorKind::OutputTooLarge);
+            }
+            self.out.push_str(&CRLF_INDENT_TABLE[..total]);
+            return true;
+        }
         let nl = if self.crlf { "\r\n" } else { "\n" };
-        if nl.len() > MAX_OUTPUT.saturating_sub(self.out_len) {
+        if nl.len() > MAX_OUTPUT.saturating_sub(self.out.len()) {
             return self.fail(JsonErrorKind::OutputTooLarge);
         }
-        if let Some(ref mut out) = self.out {
-            out.push_str(nl);
-        }
-        self.out_len += nl.len();
-        self.emit_spaces(depth * 2)
+        self.out.push_str(nl);
+        self.emit_spaces(spaces)
     }
 
+    #[inline(always)]
     fn punct(&mut self) -> bool {
-        let s = self.pos;
+        let b = self.src[self.pos] as char;
         self.pos += 1;
-        self.emit_slice(s, self.pos)
+        self.emit_byte(b)
     }
 
+    #[inline(always)]
     fn digits(&mut self) -> bool {
-        if !matches!(self.peek(), Some(b'0'..=b'9')) {
+        let src = self.src;
+        let len = src.len();
+        if self.pos >= len || !src[self.pos].is_ascii_digit() {
             return self.fail(JsonErrorKind::ExpectedDigit);
         }
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
+        self.pos += 1;
+        while self.pos < len && src[self.pos].is_ascii_digit() {
             self.pos += 1;
         }
         true
@@ -208,10 +248,26 @@ impl<'a> Parser<'a> {
 
     fn string_token(&mut self) -> bool {
         let first = self.pos;
-        if !self.take(b'"') {
+        let src = self.src;
+        let len = src.len();
+        if self.pos >= len || src[self.pos] != b'"' {
             return self.fail(JsonErrorKind::ExpectedStringKey);
         }
-        while let Some(b) = self.peek() {
+        self.pos += 1;
+        while self.pos < len {
+            // Auto-vectorizable tight scan over unescaped non-control string body bytes.
+            while self.pos < len {
+                let b = src[self.pos];
+                if b >= 0x20 && b != b'"' && b != b'\\' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.pos >= len {
+                break;
+            }
+            let b = src[self.pos];
             if b == b'"' {
                 self.pos += 1;
                 return self.emit_slice(first, self.pos);
@@ -219,10 +275,7 @@ impl<'a> Parser<'a> {
             if b < 0x20 {
                 return self.fail(JsonErrorKind::ControlCharInString);
             }
-            if b != b'\\' {
-                self.pos += 1;
-                continue;
-            }
+            // Escape sequence (`b == b'\\'`)
             self.pos += 1;
             if self.take(b'u') {
                 for _ in 0..4 {
@@ -245,7 +298,7 @@ impl<'a> Parser<'a> {
         if depth >= MAX_DEPTH {
             return self.fail(JsonErrorKind::MaxDepthExceeded);
         }
-        let object = self.peek() == Some(b'{');
+        let object = self.src[self.pos] == b'{';
         let close = if object { b'}' } else { b']' };
         if !self.punct() {
             return false;
@@ -266,7 +319,13 @@ impl<'a> Parser<'a> {
                 if self.peek() != Some(b':') {
                     return self.fail(JsonErrorKind::ExpectedColon);
                 }
-                if !self.punct() || (self.op == JsonOp::Pretty && !self.emit_spaces(1)) {
+                self.pos += 1;
+                if self.op == JsonOp::Pretty {
+                    if 2 > MAX_OUTPUT.saturating_sub(self.out.len()) {
+                        return self.fail(JsonErrorKind::OutputTooLarge);
+                    }
+                    self.out.push_str(": ");
+                } else if self.op == JsonOp::Compact && !self.emit_byte(':') {
                     return false;
                 }
                 self.spaces();
@@ -313,7 +372,12 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(always)]
     fn literal(&mut self, lit: &[u8], start: usize) -> bool {
+        if self.src[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            return self.emit_slice(start, self.pos);
+        }
         for &b in lit {
             if !self.take(b) {
                 return self.fail(JsonErrorKind::InvalidLiteral);
@@ -336,22 +400,16 @@ impl<'a> Parser<'a> {
 }
 
 pub fn process_json(input: &str, op: JsonOp, crlf: bool) -> JsonOutcome {
-    let mut pass1 = Parser::new(input, op, crlf, None);
-    if !pass1.parse() {
-        return JsonOutcome::Error(pass1.error.unwrap());
+    let mut parser = Parser::new(input, op, crlf);
+    if !parser.parse() {
+        return JsonOutcome::Error(parser.error.unwrap());
     }
     if op == JsonOp::Validate {
         return JsonOutcome::Valid;
     }
-    let out = String::with_capacity(pass1.out_len);
-    let mut pass2 = Parser::new(input, op, crlf, Some(out));
-    if !pass2.parse() {
-        return JsonOutcome::Error(pass2.error.unwrap());
-    }
-    let formatted = pass2.out.unwrap();
-    if formatted == input {
+    if parser.out == input {
         JsonOutcome::AlreadyFormatted
     } else {
-        JsonOutcome::Formatted(formatted)
+        JsonOutcome::Formatted(parser.out)
     }
 }

@@ -31,12 +31,14 @@ extension EditorView: NSTextInputClient {
   }
 
   func selectedRange() -> NSRange {
+    guard !coreFreed else { return NSRange(location: 0, length: 0) }
     var state = QdImeState()
     qd_editor_ime_state(core, &state)
     return NSRange(location: state.sel_start_u16, length: state.sel_len_u16)
   }
 
   func markedRange() -> NSRange {
+    guard !coreFreed else { return NSRange(location: NSNotFound, length: 0) }
     var state = QdImeState()
     qd_editor_ime_state(core, &state)
     if state.has_marked {
@@ -46,6 +48,7 @@ extension EditorView: NSTextInputClient {
   }
 
   func hasMarkedText() -> Bool {
+    guard !coreFreed else { return false }
     var state = QdImeState()
     qd_editor_ime_state(core, &state)
     return state.is_composing
@@ -83,10 +86,7 @@ extension EditorView: NSTextInputClient {
     let winPt = win.convertPoint(fromScreen: point)
     let local = convert(winPt, from: nil)
     let line = layoutCache.line(atY: max(0, local.y - textInset.height))
-    guard let snap = snapshotLine(line) else { return 0 }
-    let cached = layoutCache.layout(
-      lineIndex: line, text: snap.text, isMonoLine: snap.isMono,
-      runs: snap.runs, fonts: fonts, theme: theme)
+    guard let cached = ensureLineLayout(line) else { return 0 }
     return layoutCache.hitTest(
       cached: cached, localX: max(0, local.x - textInset.width),
       localY: max(0, local.y - textInset.height - layoutCache.lineY(line)),

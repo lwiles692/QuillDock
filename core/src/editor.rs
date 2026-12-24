@@ -8,12 +8,15 @@ use crate::draft::{self, DraftSnapshot};
 use crate::highlight::{AsyncReadyCallback, Highlighter};
 use crate::ime::ImeState;
 use crate::json_tool::{process_json, JsonError, JsonErrorKind, JsonOp, JsonOutcome};
-use crate::sql_tool::{process_sql, SqlOp, SqlOutcome};
 use crate::search::{SearchOptions, SearchState};
 use crate::segment::LanguageMode;
 use crate::selection::{Selection, SelectionSet};
+use crate::sql_tool::{process_sql, SqlOp, SqlOutcome};
 use crate::transaction::{ChangeSet, EditOp, History, HistoryEntry, UndoGroupKind};
-use crate::viewport::{build_line_snapshot, LineSnapshot};
+use crate::viewport::{
+    build_line_overlays, build_line_snapshot, compute_line_version, CaretOverlay, LineSnapshot,
+    Utf16Range,
+};
 
 pub const INDENT_WIDTH: usize = 2;
 
@@ -107,6 +110,7 @@ impl Editor {
         }
     }
 
+    #[inline]
     pub fn mode(&self) -> LanguageMode {
         self.highlighter.mode()
     }
@@ -125,12 +129,54 @@ impl Editor {
         }
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.buffer.is_empty() && !self.ime.is_composing()
     }
 
+    #[inline]
+    pub fn is_draft_dirty(&self) -> bool {
+        self.draft_dirty && !self.cleaned_exit && self.draft_path.is_some()
+    }
+
+    #[inline]
     pub fn line_count(&self) -> usize {
         self.buffer.line_count()
+    }
+
+    /// Fast zero-allocation 64-bit fingerprint of `line_index`'s text + syntax style runs.
+    #[inline]
+    pub fn line_version(&self, line_index: usize) -> u64 {
+        let default_mono = !matches!(self.mode(), LanguageMode::Auto | LanguageMode::Plain);
+        compute_line_version(
+            &self.buffer,
+            &self.highlighter.snapshot,
+            self.json_error_range.as_ref(),
+            line_index,
+            default_mono,
+        )
+    }
+
+    /// Populates dynamic per-line overlays (`selections`, `search_matches`, `carets`) without allocating
+    /// line `text` or `StyleRun`s when the UI's text layout cache already holds `line_index`.
+    #[inline]
+    pub fn line_overlays(
+        &self,
+        line_index: usize,
+        selections_out: &mut Vec<Utf16Range>,
+        matches_out: &mut Vec<(Utf16Range, bool)>,
+        carets_out: &mut Vec<CaretOverlay>,
+    ) {
+        build_line_overlays(
+            &self.buffer,
+            &self.selections,
+            &self.ime,
+            &self.search,
+            line_index,
+            selections_out,
+            matches_out,
+            carets_out,
+        );
     }
 
     pub fn line_snapshot(&self, line_index: usize) -> LineSnapshot {
@@ -184,11 +230,12 @@ impl Editor {
         }
     }
 
-    fn apply_changeset(
+    fn apply_changeset_ext(
         &mut self,
         cs: ChangeSet,
         after_sel: SelectionSet,
         kind: UndoGroupKind,
+        refresh_search: bool,
     ) -> u32 {
         if cs.is_empty() {
             return DIRTY_NONE;
@@ -198,8 +245,10 @@ impl Editor {
         let (inverse, records) = cs.apply(&mut self.buffer);
         let after = after_sel.normalized(&self.buffer);
         self.selections = after.clone();
+        self.highlighter
+            .schedule(self.buffer.rope(), &records, Some(&cs));
         self.history.record(HistoryEntry {
-            forward: cs.clone(),
+            forward: cs,
             inverse,
             before_sel,
             after_sel: after,
@@ -208,13 +257,22 @@ impl Editor {
             single_cursor,
         });
         self.json_error_range = None;
-        self.highlighter.schedule(self.buffer.rope(), &records, Some(&cs));
-        if !self.search.query.is_empty() {
+        if refresh_search && !self.search.query.is_empty() {
             self.search
                 .refresh_matches(&self.buffer, Some(self.selections.primary_sel().start()));
         }
         self.mark_draft_dirty();
         DIRTY_TEXT | DIRTY_STYLE | DIRTY_SELECTION | DIRTY_SEARCH | DIRTY_STATUS
+    }
+
+    #[inline]
+    fn apply_changeset(
+        &mut self,
+        cs: ChangeSet,
+        after_sel: SelectionSet,
+        kind: UndoGroupKind,
+    ) -> u32 {
+        self.apply_changeset_ext(cs, after_sel, kind, true)
     }
 
     pub fn insert_text(&mut self, text: &str) -> u32 {
@@ -227,8 +285,11 @@ impl Editor {
             return DIRTY_NONE;
         }
         let (norm, _) = normalize_line_endings(text);
-        let mut ops = Vec::with_capacity(self.selections.ranges.len());
-        let mut new_ranges = Vec::with_capacity(self.selections.ranges.len());
+        let norm_str = norm.as_ref();
+        let norm_len = norm_str.len();
+        let count = self.selections.ranges.len();
+        let mut ops = Vec::with_capacity(count);
+        let mut new_ranges = Vec::with_capacity(count);
         let mut delta: isize = 0;
 
         for sel in &self.selections.ranges {
@@ -237,15 +298,17 @@ impl Editor {
             ops.push(EditOp {
                 start: s,
                 end: e,
-                insert: norm.to_string(),
+                insert: norm_str.to_string(),
             });
-            let new_pos = (s as isize + delta + norm.len() as isize).max(0) as usize;
+            let new_pos = (s as isize + delta + norm_len as isize).max(0) as usize;
             new_ranges.push(Selection::caret(new_pos));
-            delta += norm.len() as isize - (e as isize - s as isize);
+            delta += norm_len as isize - (e as isize - s as isize);
         }
 
         let after_sel = SelectionSet::from_ranges(new_ranges, self.selections.primary);
-        let actual_kind = if self.selections.is_multi() || norm.contains('\n') || norm.chars().count() > 1 {
+        let is_multi_char_or_nl =
+            memchr::memchr(b'\n', norm_str.as_bytes()).is_some() || norm_str.chars().nth(1).is_some();
+        let actual_kind = if self.selections.is_multi() || is_multi_char_or_nl {
             UndoGroupKind::Atomic
         } else {
             kind
@@ -260,28 +323,30 @@ impl Editor {
             return DIRTY_NONE;
         }
         let (norm, _) = normalize_line_endings(text);
-        let lines: Vec<&str> = norm.split('\n').collect();
-        if self.selections.is_multi() && lines.len() == self.selections.ranges.len() {
-            let mut ops = Vec::with_capacity(lines.len());
-            let mut new_ranges = Vec::with_capacity(lines.len());
-            let mut delta: isize = 0;
-            for (sel, line_text) in self.selections.ranges.iter().zip(lines.iter()) {
-                let s = sel.start();
-                let e = sel.end();
-                ops.push(EditOp {
-                    start: s,
-                    end: e,
-                    insert: (*line_text).to_string(),
-                });
-                let new_pos = (s as isize + delta + line_text.len() as isize).max(0) as usize;
-                new_ranges.push(Selection::caret(new_pos));
-                delta += line_text.len() as isize - (e as isize - s as isize);
+        if self.selections.is_multi() {
+            let cursor_count = self.selections.ranges.len();
+            let nl_count = memchr::memchr_iter(b'\n', norm.as_bytes()).count();
+            if nl_count + 1 == cursor_count {
+                let mut ops = Vec::with_capacity(cursor_count);
+                let mut new_ranges = Vec::with_capacity(cursor_count);
+                let mut delta: isize = 0;
+                for (sel, line_text) in self.selections.ranges.iter().zip(norm.split('\n')) {
+                    let s = sel.start();
+                    let e = sel.end();
+                    ops.push(EditOp {
+                        start: s,
+                        end: e,
+                        insert: line_text.to_string(),
+                    });
+                    let new_pos = (s as isize + delta + line_text.len() as isize).max(0) as usize;
+                    new_ranges.push(Selection::caret(new_pos));
+                    delta += line_text.len() as isize - (e as isize - s as isize);
+                }
+                let after = SelectionSet::from_ranges(new_ranges, self.selections.primary);
+                return self.apply_changeset(ChangeSet { ops }, after, UndoGroupKind::Atomic);
             }
-            let after = SelectionSet::from_ranges(new_ranges, self.selections.primary);
-            self.apply_changeset(ChangeSet { ops }, after, UndoGroupKind::Atomic)
-        } else {
-            self.insert_text_with_kind(&norm, UndoGroupKind::Atomic)
         }
+        self.insert_text_with_kind(&norm, UndoGroupKind::Atomic)
     }
 
     /// Multi-cursor IME preedit update (preserves all secondary cursors!).
@@ -302,7 +367,7 @@ impl Editor {
         }
         let kind = if !was_composing
             && !self.selections.is_multi()
-            && text.chars().count() == 1
+            && text.chars().nth(1).is_none()
             && text != "\n"
         {
             UndoGroupKind::Typing
@@ -322,8 +387,9 @@ impl Editor {
 
     fn delete_selection_or(&mut self, forward: bool, word: bool, to_line_end: bool) -> u32 {
         self.ime.take_clear();
-        let mut raw_intervals: Vec<(usize, usize)> = Vec::new();
-        let mut anchors: Vec<usize> = Vec::with_capacity(self.selections.ranges.len());
+        let count = self.selections.ranges.len();
+        let mut raw_intervals: Vec<(usize, usize)> = Vec::with_capacity(count);
+        let mut anchors: Vec<usize> = Vec::with_capacity(count);
 
         for sel in &self.selections.ranges {
             let (s, e) = if !sel.is_empty() {
@@ -361,8 +427,13 @@ impl Editor {
             return DIRTY_NONE;
         }
 
-        // Merge overlapping/adjacent deletion intervals before computing ops & caret mapping.
-        raw_intervals.sort_unstable_by_key(|&(s, e)| (s, e));
+        // Merge overlapping/adjacent deletion intervals.
+        if !raw_intervals
+            .windows(2)
+            .all(|w| (w[0].0, w[0].1) <= (w[1].0, w[1].1))
+        {
+            raw_intervals.sort_unstable_by_key(|&(s, e)| (s, e));
+        }
         let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_intervals.len());
         for (s, e) in raw_intervals {
             if let Some(last) = merged.last_mut() {
@@ -383,23 +454,32 @@ impl Editor {
             })
             .collect();
 
-        let new_ranges: Vec<Selection> = anchors
-            .into_iter()
-            .map(|anchor| {
-                let mut removed_before = 0usize;
-                for &(ms, me) in &merged {
-                    if me <= anchor {
-                        removed_before += me - ms;
-                    } else if ms < anchor {
-                        removed_before += anchor - ms;
-                        break;
-                    } else {
-                        break;
-                    }
+        // Precompute prefix sums of `merged` deletion lengths so each anchor maps in O(log M)
+        // (or O(1) amortized via monotonic cursor since `sels.ranges` is sorted!).
+        let mut prefix_removed = Vec::with_capacity(merged.len() + 1);
+        prefix_removed.push(0usize);
+        for &(ms, me) in &merged {
+            prefix_removed.push(prefix_removed.last().unwrap() + (me - ms));
+        }
+
+        let mut new_ranges = Vec::with_capacity(anchors.len());
+        let mut m_idx = 0usize;
+        let mut prev_anchor = 0usize;
+        for anchor in anchors {
+            if anchor < prev_anchor {
+                m_idx = merged.partition_point(|&(_, me)| me <= anchor);
+            } else {
+                while m_idx < merged.len() && merged[m_idx].1 <= anchor {
+                    m_idx += 1;
                 }
-                Selection::caret(anchor.saturating_sub(removed_before))
-            })
-            .collect();
+            }
+            prev_anchor = anchor;
+            let mut removed_before = prefix_removed[m_idx];
+            if m_idx < merged.len() && merged[m_idx].0 < anchor {
+                removed_before += anchor - merged[m_idx].0;
+            }
+            new_ranges.push(Selection::caret(anchor.saturating_sub(removed_before)));
+        }
 
         let kind = if !forward && !word && !to_line_end && self.selections.ranges.len() == 1 {
             UndoGroupKind::Delete
@@ -412,30 +492,28 @@ impl Editor {
 
     fn indent(&mut self, outdent: bool) -> u32 {
         self.ime.take_clear();
-        let spaces = " ".repeat(INDENT_WIDTH);
+        const SPACES: &str = "  ";
 
-        // Single-line Tab (no newline inside selection) inserts spaces at each caret/selection.
         if !outdent {
             let any_multiline = self.selections.ranges.iter().any(|s| {
                 !s.is_empty()
-                    && self
-                        .buffer
-                        .byte_to_line(s.start())
+                    && self.buffer.byte_to_line(s.start())
                         != self.buffer.byte_to_line(s.end().saturating_sub(1))
             });
             if !any_multiline {
-                return self.insert_text_with_kind(&spaces, UndoGroupKind::Atomic);
+                return self.insert_text_with_kind(SPACES, UndoGroupKind::Atomic);
             }
         }
 
-        // Line-based indent / outdent (works seamlessly with multiple cursors!).
         let lines = self.selections.touched_lines(&self.buffer);
-        let mut ops = Vec::new();
-        let mut line_deltas: Vec<(usize, isize, usize)> = Vec::new(); // (line_start, delta, removed)
+        let mut ops = Vec::with_capacity(lines.len());
+        let mut line_deltas: Vec<(usize, isize, usize, isize)> = Vec::with_capacity(lines.len()); // (ls, delta, rem, cum_before)
+        let mut cum: isize = 0;
 
         for line in lines {
-            let ls = self.buffer.line_start_byte(line);
-            let le = self.buffer.line_end_byte(line);
+            let (content, _) = self.buffer.line_byte_ranges(line);
+            let ls = content.start;
+            let le = content.end;
             if outdent {
                 let rem = self.buffer.leading_outdent_bytes(line, INDENT_WIDTH);
                 if rem > 0 {
@@ -444,33 +522,47 @@ impl Editor {
                         end: ls + rem,
                         insert: String::new(),
                     });
-                    line_deltas.push((ls, -(rem as isize), rem));
+                    let d = -(rem as isize);
+                    line_deltas.push((ls, d, rem, cum));
+                    cum += d;
                 }
             } else if le > ls {
                 ops.push(EditOp {
                     start: ls,
                     end: ls,
-                    insert: spaces.clone(),
+                    insert: SPACES.to_string(),
                 });
-                line_deltas.push((ls, INDENT_WIDTH as isize, 0));
+                let d = INDENT_WIDTH as isize;
+                line_deltas.push((ls, d, 0, cum));
+                cum += d;
             }
         }
 
         if ops.is_empty() {
             return DIRTY_NONE;
         }
+        let total_delta = cum;
 
+        // O(log L) binary-searched coordinate mapping instead of O(L) per cursor!
         let map_pos = |pos: usize, is_anchor_or_caret: bool| -> usize {
-            let mut shift: isize = 0;
-            for &(ls, d, rem) in &line_deltas {
-                if d > 0 {
-                    if pos > ls || (pos == ls && !is_anchor_or_caret) {
-                        shift += d;
-                    }
-                } else if pos >= ls + rem {
-                    shift += d;
-                } else if pos > ls {
-                    shift -= (pos - ls) as isize;
+            let idx = line_deltas.partition_point(|&(ls, _, _, _)| ls < pos);
+            let mut shift = if idx < line_deltas.len() {
+                line_deltas[idx].3
+            } else {
+                total_delta
+            };
+            // Check if previous entry's deleted indentation `[prev_ls .. prev_ls + rem)` straddles `pos`.
+            if idx > 0 {
+                let (pls, pd, prem, pcum) = line_deltas[idx - 1];
+                if pd < 0 && pos < pls + prem {
+                    shift = pcum - (pos - pls) as isize;
+                    return (pos as isize + shift).max(0) as usize;
+                }
+            }
+            if idx < line_deltas.len() {
+                let (cls, cd, _, _) = line_deltas[idx];
+                if cls == pos && cd > 0 && !is_anchor_or_caret {
+                    shift += cd;
                 }
             }
             (pos as isize + shift).max(0) as usize
@@ -503,13 +595,31 @@ impl Editor {
             return DIRTY_NONE;
         }
         let needle = self.buffer.slice_bytes(p.range());
-        let exclude: Vec<Range<usize>> = self.selections.ranges.iter().map(|s| s.range()).collect();
-        if let Some(found) = SearchState::find_next_literal(&self.buffer, &needle, p.end(), &exclude)
-        {
-            let mut ranges = self.selections.ranges.clone();
-            ranges.push(Selection::new(found.start, found.end));
-            let new_primary = ranges.len() - 1;
-            self.selections = SelectionSet::from_ranges(ranges, new_primary);
+        if let Some(found) = SearchState::find_next_literal_sorted(
+            &self.buffer,
+            &needle,
+            p.end(),
+            &self.selections.ranges,
+        ) {
+            let new_sel = Selection::new(found.start, found.end);
+            // Fast O(1) push when `found` is after all existing selections (common forward Cmd+D case),
+            // or O(log C) binary-search insertion without allocating/sorting a `tagged` vector!
+            if self
+                .selections
+                .ranges
+                .last()
+                .is_some_and(|last| last.end() <= found.start)
+            {
+                self.selections.ranges.push(new_sel);
+                self.selections.primary = self.selections.ranges.len() - 1;
+            } else {
+                let ins_idx = self
+                    .selections
+                    .ranges
+                    .partition_point(|s| (s.start(), s.end()) < (found.start, found.end));
+                self.selections.ranges.insert(ins_idx, new_sel);
+                self.selections.primary = ins_idx;
+            }
             return DIRTY_SELECTION;
         }
         DIRTY_NONE
@@ -619,11 +729,12 @@ impl Editor {
 
             Command::Undo => {
                 self.ime.take_clear();
+                let inv_cs = self.history.peek_undo_inverse_cloned();
                 if let Some((sel, records)) = self.history.undo(&mut self.buffer) {
                     self.selections = sel.normalized(&self.buffer);
                     self.json_error_range = None;
                     self.highlighter
-                        .schedule(self.buffer.rope(), &records, None);
+                        .schedule(self.buffer.rope(), &records, inv_cs.as_ref());
                     if !self.search.query.is_empty() {
                         self.search.refresh_matches(&self.buffer, None);
                     }
@@ -635,11 +746,12 @@ impl Editor {
             }
             Command::Redo => {
                 self.ime.take_clear();
+                let fwd_cs = self.history.peek_redo_forward_cloned();
                 if let Some((sel, records)) = self.history.redo(&mut self.buffer) {
                     self.selections = sel.normalized(&self.buffer);
                     self.json_error_range = None;
                     self.highlighter
-                        .schedule(self.buffer.rope(), &records, None);
+                        .schedule(self.buffer.rope(), &records, fwd_cs.as_ref());
                     if !self.search.query.is_empty() {
                         self.search.refresh_matches(&self.buffer, None);
                     }
@@ -714,7 +826,9 @@ impl Editor {
     ) -> u32 {
         let r = self.buffer.line_content_bytes(line);
         let base_u16 = self.buffer.byte_to_utf16(r.start);
-        let target_byte = self.buffer.clamp_to_grapheme(self.buffer.utf16_to_byte(base_u16 + utf16_col));
+        let target_byte = self
+            .buffer
+            .clamp_to_grapheme(self.buffer.utf16_to_byte(base_u16 + utf16_col));
         let clamped = target_byte.clamp(r.start, r.end);
         self.ime.take_clear();
 
@@ -735,7 +849,10 @@ impl Editor {
     pub fn select_word_at_line_utf16(&mut self, line: usize, utf16_col: usize) -> u32 {
         let r = self.buffer.line_content_bytes(line);
         let base_u16 = self.buffer.byte_to_utf16(r.start);
-        let byte = self.buffer.utf16_to_byte(base_u16 + utf16_col).clamp(r.start, r.end);
+        let byte = self
+            .buffer
+            .utf16_to_byte(base_u16 + utf16_col)
+            .clamp(r.start, r.end);
         let w = self.buffer.word_at(byte);
         self.ime.take_clear();
         self.selections = SelectionSet::from_range(w.start, w.end);
@@ -784,13 +901,19 @@ impl Editor {
         let Some(active_range) = self.search.active_match() else {
             return (DIRTY_NONE, self.search_stats());
         };
-        let full = self.buffer.export_all(false);
-        let repl = self.search.replacement_for(&full, active_range.clone(), replacement);
+        let repl = if self.search.options.regex {
+            self.buffer.with_byte_slice(active_range.clone(), |matched| {
+                self.search.replacement_for(matched, replacement)
+            })
+        } else {
+            replacement.to_string()
+        };
         let end = active_range.start + repl.len();
-        let dirty = self.apply_changeset(
+        let dirty = self.apply_changeset_ext(
             ChangeSet::single(active_range.start, active_range.end, repl),
             SelectionSet::from_range(active_range.start, end),
             UndoGroupKind::Atomic,
+            false,
         );
         self.search.refresh_matches(&self.buffer, Some(end));
         if let Some(next) = self.search.active_match() {
@@ -803,12 +926,19 @@ impl Editor {
         if self.search.matches.is_empty() {
             return (DIRTY_NONE, self.search_stats());
         }
-        let full = self.buffer.export_all(false);
+        let is_regex = self.search.options.regex;
         let mut ops = Vec::with_capacity(self.search.matches.len());
         let mut last_end = 0usize;
         let mut delta: isize = 0;
+
         for m in &self.search.matches {
-            let repl = self.search.replacement_for(&full, m.clone(), replacement);
+            let repl = if is_regex {
+                self.buffer.with_byte_slice(m.clone(), |matched| {
+                    self.search.replacement_for(matched, replacement)
+                })
+            } else {
+                replacement.to_string()
+            };
             delta += repl.len() as isize - (m.end as isize - m.start as isize);
             last_end = (m.start as isize + delta).max(0) as usize;
             ops.push(EditOp {
@@ -817,10 +947,11 @@ impl Editor {
                 insert: repl,
             });
         }
-        let dirty = self.apply_changeset(
+        let dirty = self.apply_changeset_ext(
             ChangeSet { ops },
             SelectionSet::single(last_end),
             UndoGroupKind::Atomic,
+            false,
         );
         self.search.refresh_matches(&self.buffer, Some(0));
         (dirty | DIRTY_SEARCH, self.search_stats())
@@ -846,10 +977,12 @@ impl Editor {
         } else {
             0..self.buffer.len_bytes()
         };
-        let input = self.buffer.slice_bytes(range.clone());
         let pretty = op == JsonOp::Pretty;
+        let outcome = self
+            .buffer
+            .with_byte_slice(range.clone(), |input| process_json(input, op, false));
 
-        match process_json(&input, op, false) {
+        match outcome {
             JsonOutcome::Valid => {
                 self.json_error_range = None;
                 (DIRTY_STATUS | DIRTY_STYLE, JsonActionResult::Valid { is_selection })
@@ -885,7 +1018,6 @@ impl Editor {
                 )
             }
             JsonOutcome::Error(mut err) => {
-                // Convert byte offset relative to slice into document byte offset for error underline.
                 let doc_byte = (range.start + err.byte_offset).min(self.buffer.len_bytes());
                 err.byte_offset = doc_byte;
                 let end = if doc_byte < self.buffer.len_bytes() {
@@ -914,19 +1046,25 @@ impl Editor {
             return false;
         }
         let sel = self.selections.primary_sel();
-        let slice = if !sel.is_empty() {
-            self.buffer.slice_bytes(sel.range())
+        let full_range = if !sel.is_empty() {
+            sel.range()
         } else {
-            self.buffer.export_all(false)
+            0..self.buffer.len_bytes()
         };
-        let trimmed = slice.trim_start();
-        if trimmed.starts_with('{') || trimmed.starts_with('[') {
-            return false;
-        }
-        matches!(
-            crate::segment::score_unfenced_block(&slice),
-            Some((LanguageMode::Sql, _, _))
-        )
+        let sample_end = self
+            .buffer
+            .clamp_to_char_boundary((full_range.start + 8192).min(full_range.end));
+        self.buffer
+            .with_byte_slice(full_range.start..sample_end, |slice| {
+                let trimmed = slice.trim_start();
+                if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                    return false;
+                }
+                matches!(
+                    crate::segment::score_unfenced_block(slice),
+                    Some((LanguageMode::Sql, _, _))
+                )
+            })
     }
 
     pub fn run_sql(&mut self, op: SqlOp) -> (u32, SqlActionResult) {
@@ -941,10 +1079,12 @@ impl Editor {
         } else {
             0..self.buffer.len_bytes()
         };
-        let input = self.buffer.slice_bytes(range.clone());
         let pretty = op == SqlOp::Pretty;
+        let outcome = self
+            .buffer
+            .with_byte_slice(range.clone(), |input| process_sql(input, op));
 
-        match process_sql(&input, op) {
+        match outcome {
             SqlOutcome::Empty => (DIRTY_STATUS, SqlActionResult::Empty { is_selection }),
             SqlOutcome::OutputTooLarge => {
                 (DIRTY_STATUS, SqlActionResult::TooLarge { is_selection })

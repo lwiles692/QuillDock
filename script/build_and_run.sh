@@ -60,7 +60,7 @@ xcrun swiftc \
     -framework CoreGraphics \
     -framework Carbon \
     -swift-version 5 \
-    -O \
+    -O -whole-module-optimization \
     -target "${TARGET_ARCH}-apple-macosx13.0" \
     "${SOURCES[@]}" \
     -o ".build/QuillDock-${TARGET_ARCH}"

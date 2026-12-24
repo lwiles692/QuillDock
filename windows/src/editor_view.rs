@@ -1,12 +1,18 @@
-//! Direct2D + DirectWrite custom-drawn editor view with per-logical-line layout caching,
-//! Fenwick-tree virtual heights, dual-font Prose/Mono mixing, and multi-cursor/IME rendering.
+//! Direct2D + DirectWrite custom-drawn editor view with content-versioned per-line layout caching,
+//! height-preserving Fenwick virtual heights, cached D2D brushes, dual-font Prose/Mono mixing,
+//! and zero-allocation overlay rendering.
 
 use std::collections::HashMap;
 
-use quill_core::{FontClass, LineSnapshot, StyleId, ThemePalette, RUN_FLAG_BOLD, RUN_FLAG_ERROR_SQUIGGLE, RUN_FLAG_INLINE_CODE_BG};
+use quill_core::{
+    CaretOverlay, Editor, FontClass, LineSnapshot, StyleId, ThemePalette, Utf16Range,
+    RUN_FLAG_BOLD, RUN_FLAG_ERROR_SQUIGGLE, RUN_FLAG_INLINE_CODE_BG,
+};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
@@ -21,6 +27,8 @@ use windows::Win32::Graphics::DirectWrite::{
 
 use crate::hotkey::to_wide_nul;
 
+const MAX_POOL_ENTRIES: usize = 4096;
+
 pub struct HeightTree {
     tree: Vec<f32>,
     values: Vec<f32>,
@@ -31,15 +39,36 @@ impl HeightTree {
     pub fn new(count: usize, default_value: f32) -> Self {
         let count = count.max(1);
         let values = vec![default_value; count];
-        let mut tree = vec![0.0f32; count + 1];
-        for i in 1..=count {
-            tree[i] += default_value;
+        let mut this = Self {
+            tree: vec![0.0f32; count + 1],
+            values,
+            count,
+        };
+        this.rebuild_from_values();
+        this
+    }
+
+    fn rebuild_from_values(&mut self) {
+        self.tree.fill(0.0);
+        for i in 1..=self.count {
+            self.tree[i] += self.values[i - 1];
             let parent = i + (i & (!i + 1));
-            if parent <= count {
-                tree[parent] += tree[i];
+            if parent <= self.count {
+                self.tree[parent] += self.tree[i];
             }
         }
-        Self { tree, values, count }
+    }
+
+    /// Resizes line count while preserving existing measured heights for `0..min(old, new)`.
+    pub fn resize(&mut self, new_count: usize, default_value: f32) {
+        let target = new_count.max(1);
+        if target == self.count {
+            return;
+        }
+        self.values.resize(target, default_value);
+        self.count = target;
+        self.tree.resize(target + 1, 0.0);
+        self.rebuild_from_values();
     }
 
     pub fn total_height(&self) -> f32 {
@@ -103,19 +132,44 @@ fn color_f(rgb: u32, alpha: f32) -> D2D1_COLOR_F {
     }
 }
 
+#[derive(Clone)]
 pub struct CachedLine {
+    pub version: u64,
+    pub is_mono_line: bool,
     pub layout: IDWriteTextLayout,
+    pub inline_code_runs: Vec<Utf16Range>,
+    pub error_runs: Vec<Utf16Range>,
     pub width: f32,
+    pub height: f32,
+}
+
+struct CachedBrushes {
+    dark: bool,
+    fg: ID2D1SolidColorBrush,
+    accent: Option<ID2D1SolidColorBrush>,
+    sel: Option<ID2D1SolidColorBrush>,
+    search_match: Option<ID2D1SolidColorBrush>,
+    search_active: Option<ID2D1SolidColorBrush>,
+    code_bg: Option<ID2D1SolidColorBrush>,
+    err: Option<ID2D1SolidColorBrush>,
+    placeholder: Option<ID2D1SolidColorBrush>,
+    styles: [Option<ID2D1SolidColorBrush>; StyleId::COUNT],
 }
 
 pub struct EditorRenderer {
     d2d_factory: ID2D1Factory,
     dwrite_factory: IDWriteFactory,
     render_target: Option<ID2D1HwndRenderTarget>,
+    brushes: Option<CachedBrushes>,
     prose_format: Option<IDWriteTextFormat>,
     mono_format: Option<IDWriteTextFormat>,
+    mono_family_wide: Vec<u16>,
     heights: HeightTree,
     cache: HashMap<usize, CachedLine>,
+    version_pool: HashMap<u64, CachedLine>,
+    sel_scratch: Vec<Utf16Range>,
+    match_scratch: Vec<(Utf16Range, bool)>,
+    caret_scratch: Vec<CaretOverlay>,
     pub scroll_y: f32,
     pub wrap_width: f32,
     pub line_height: f32,
@@ -137,10 +191,16 @@ impl EditorRenderer {
             d2d_factory,
             dwrite_factory,
             render_target: None,
+            brushes: None,
             prose_format: None,
             mono_format: None,
+            mono_family_wide: to_wide_nul("Consolas"),
             heights: HeightTree::new(1, 24.0),
             cache: HashMap::new(),
+            version_pool: HashMap::new(),
+            sel_scratch: Vec::new(),
+            match_scratch: Vec::new(),
+            caret_scratch: Vec::new(),
             scroll_y: 0.0,
             wrap_width: 600.0,
             line_height: 24.0,
@@ -168,7 +228,6 @@ impl EditorRenderer {
         self.inset_y = 14.0 * s;
 
         let prose_family = to_wide_nul("Segoe UI");
-        let mono_family = to_wide_nul("Consolas");
         let locale = to_wide_nul("zh-CN");
         unsafe {
             self.prose_format = self
@@ -186,7 +245,7 @@ impl EditorRenderer {
             self.mono_format = self
                 .dwrite_factory
                 .CreateTextFormat(
-                    PCWSTR(mono_family.as_ptr()),
+                    PCWSTR(self.mono_family_wide.as_ptr()),
                     None,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_FONT_STYLE_NORMAL,
@@ -203,12 +262,31 @@ impl EditorRenderer {
             }
         }
         self.cache.clear();
+        self.version_pool.clear();
+    }
+
+    pub fn invalidate_theme_or_fonts(&mut self, line_count: usize) {
+        self.brushes = None;
+        self.cache.clear();
+        self.version_pool.clear();
+        self.heights = HeightTree::new(line_count.max(1), self.line_height);
+    }
+
+    /// Incrementally syncs line count after text/style edits WITHOUT wiping valid cached
+    /// `IDWriteTextLayout` objects or resetting measured line heights!
+    pub fn invalidate_lines(&mut self, line_count: usize) {
+        self.heights.resize(line_count.max(1), self.line_height);
     }
 
     pub fn ensure_target(&mut self, hwnd: HWND, rect: RECT) -> Option<ID2D1HwndRenderTarget> {
         let w = (rect.right - rect.left).max(1) as u32;
         let h = (rect.bottom - rect.top).max(1) as u32;
-        self.wrap_width = (w as f32 - self.inset_x * 2.0).max(60.0);
+        let new_wrap = (w as f32 - self.inset_x * 2.0).max(60.0);
+        if (new_wrap - self.wrap_width).abs() > 0.5 {
+            self.wrap_width = new_wrap;
+            self.cache.clear();
+            self.version_pool.clear();
+        }
 
         if let Some(ref rt) = self.render_target {
             let _ = unsafe { rt.Resize(&D2D_SIZE_U { width: w, height: h }) };
@@ -226,26 +304,80 @@ impl EditorRenderer {
                 .ok()?
         };
         self.render_target = Some(rt.clone());
+        self.brushes = None;
         Some(rt)
     }
 
-    pub fn invalidate_lines(&mut self, line_count: usize) {
+    fn ensure_brushes(&mut self, rt: &ID2D1HwndRenderTarget, palette: &ThemePalette) -> bool {
+        if self.brushes.as_ref().is_some_and(|b| b.dark == self.dark) {
+            return true;
+        }
+        // Theme changed: cached layouts hold `SetDrawingEffect` brushes from old palette.
         self.cache.clear();
-        self.heights = HeightTree::new(line_count.max(1), self.line_height);
+        self.version_pool.clear();
+        unsafe {
+            let Ok(fg) = rt.CreateSolidColorBrush(&color_f(palette.foreground, 1.0), None) else {
+                return false;
+            };
+            let styles = std::array::from_fn(|idx| {
+                rt.CreateSolidColorBrush(&color_f(palette.styles[idx], 1.0), None)
+                    .ok()
+            });
+            self.brushes = Some(CachedBrushes {
+                dark: self.dark,
+                fg,
+                accent: rt.CreateSolidColorBrush(&color_f(palette.accent, 1.0), None).ok(),
+                sel: rt
+                    .CreateSolidColorBrush(&color_f(palette.selection_bg, 0.85), None)
+                    .ok(),
+                search_match: rt
+                    .CreateSolidColorBrush(&color_f(palette.search_match_bg, 0.85), None)
+                    .ok(),
+                search_active: rt
+                    .CreateSolidColorBrush(&color_f(palette.search_active_bg, 0.92), None)
+                    .ok(),
+                code_bg: rt
+                    .CreateSolidColorBrush(&color_f(palette.inline_code_bg, 1.0), None)
+                    .ok(),
+                err: rt
+                    .CreateSolidColorBrush(&color_f(palette.error_underline, 1.0), None)
+                    .ok(),
+                placeholder: rt
+                    .CreateSolidColorBrush(&color_f(palette.placeholder, 1.0), None)
+                    .ok(),
+                styles,
+            });
+        }
+        true
     }
 
-    pub fn build_line_layout(
-        &mut self,
-        rt: &ID2D1HwndRenderTarget,
-        snap: &LineSnapshot,
-        palette: &ThemePalette,
-    ) -> Option<IDWriteTextLayout> {
-        if let Some(cached) = self.cache.get(&snap.line_index) {
-            if (cached.width - self.wrap_width).abs() < 0.5 {
-                return Some(cached.layout.clone());
+    fn ensure_line_layout(&mut self, editor: &Editor, line_idx: usize) -> Option<CachedLine> {
+        let ver = editor.line_version(line_idx);
+        if ver != 0 {
+            if let Some(hit) = self.cache.get(&line_idx) {
+                if hit.version == ver && (hit.width - self.wrap_width).abs() < 0.5 {
+                    return Some(hit.clone());
+                }
+            }
+            if let Some(pooled) = self.version_pool.get(&ver) {
+                if (pooled.width - self.wrap_width).abs() < 0.5 {
+                    let cloned = pooled.clone();
+                    self.heights.set(line_idx, cloned.height);
+                    self.cache.insert(line_idx, cloned.clone());
+                    return Some(cloned);
+                }
             }
         }
 
+        let snap = editor.line_snapshot(line_idx);
+        self.build_and_store_line_layout(&snap, ver)
+    }
+
+    fn build_and_store_line_layout(
+        &mut self,
+        snap: &LineSnapshot,
+        version: u64,
+    ) -> Option<CachedLine> {
         let base_fmt = if snap.is_mono_line {
             self.mono_format.as_ref()?
         } else {
@@ -258,12 +390,25 @@ impl EditorRenderer {
                 .ok()?
         };
 
-        let mono_family = to_wide_nul("Consolas");
         let px_mono = (self.font_size - 1.0).max(10.0) * self.scale();
+        let mut inline_code_runs = Vec::new();
+        let mut error_runs = Vec::new();
 
         for run in &snap.runs {
             if run.len_utf16 == 0 {
                 continue;
+            }
+            if run.flags & RUN_FLAG_INLINE_CODE_BG != 0 {
+                inline_code_runs.push(Utf16Range {
+                    start: run.start_utf16,
+                    len: run.len_utf16,
+                });
+            }
+            if run.flags & RUN_FLAG_ERROR_SQUIGGLE != 0 {
+                error_runs.push(Utf16Range {
+                    start: run.start_utf16,
+                    len: run.len_utf16,
+                });
             }
             let range = DWRITE_TEXT_RANGE {
                 startPosition: run.start_utf16,
@@ -271,15 +416,19 @@ impl EditorRenderer {
             };
             unsafe {
                 if run.font_class == FontClass::Mono {
-                    let _ = layout.SetFontFamilyName(PCWSTR(mono_family.as_ptr()), range);
-                    let _ = layout.SetFontSize(px_mono, range);
+                    if !snap.is_mono_line {
+                        let _ = layout
+                            .SetFontFamilyName(PCWSTR(self.mono_family_wide.as_ptr()), range);
+                        let _ = layout.SetFontSize(px_mono, range);
+                    }
                 } else if run.flags & RUN_FLAG_BOLD != 0 {
                     let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range);
                 }
-                if run.style_id != StyleId::Error {
-                    let c = color_f(palette.styles[run.style_id as usize], 1.0);
-                    if let Ok(brush) = rt.CreateSolidColorBrush(&c, None) {
-                        let _ = layout.SetDrawingEffect(&brush, range);
+                if run.style_id != StyleId::Text && run.style_id != StyleId::Error {
+                    if let Some(ref brushes) = self.brushes {
+                        if let Some(ref brush) = brushes.styles[run.style_id as usize] {
+                            let _ = layout.SetDrawingEffect(brush, range);
+                        }
                     }
                 }
             }
@@ -294,15 +443,24 @@ impl EditorRenderer {
             (actual_lines.max(1) as f32 * self.line_height).max(self.line_height)
         };
 
+        let entry = CachedLine {
+            version,
+            is_mono_line: snap.is_mono_line,
+            layout,
+            inline_code_runs,
+            error_runs,
+            width: self.wrap_width,
+            height: measured_h,
+        };
         self.heights.set(snap.line_index, measured_h);
-        self.cache.insert(
-            snap.line_index,
-            CachedLine {
-                layout: layout.clone(),
-                width: self.wrap_width,
-            },
-        );
-        Some(layout)
+        self.cache.insert(snap.line_index, entry.clone());
+        if version != 0 {
+            if self.version_pool.len() >= MAX_POOL_ENTRIES {
+                self.version_pool.clear();
+            }
+            self.version_pool.insert(version, entry.clone());
+        }
+        Some(entry)
     }
 
     pub fn hit_test_line(&self, line_idx: usize, local_x: f32, local_y: f32) -> u32 {
@@ -313,9 +471,13 @@ impl EditorRenderer {
         let mut is_inside = windows::Win32::Foundation::BOOL(0);
         let mut metrics = DWRITE_HIT_TEST_METRICS::default();
         if unsafe {
-            cached
-                .layout
-                .HitTestPoint(local_x.max(0.0), local_y.max(0.0), &mut is_trailing, &mut is_inside, &mut metrics)
+            cached.layout.HitTestPoint(
+                local_x.max(0.0),
+                local_y.max(0.0),
+                &mut is_trailing,
+                &mut is_inside,
+                &mut metrics,
+            )
         }
         .is_ok()
         {
@@ -344,19 +506,33 @@ impl EditorRenderer {
         (x, y)
     }
 
-    pub fn paint(
-        &mut self,
-        hwnd: HWND,
-        rect: RECT,
-        is_empty: bool,
-        line_count: usize,
-        focused: bool,
-        snapshot_fn: impl Fn(usize) -> LineSnapshot,
-    ) {
+    /// Computes a tight client `RECT` around a single caret so `TIMER_CARET` only invalidates the caret bar.
+    pub fn caret_dirty_rect(&self, line_idx: usize, utf16_col: u32) -> RECT {
+        let (cx, cy) = self.caret_pos_in_line(line_idx, utf16_col);
+        let x = (self.inset_x + cx).floor() as i32;
+        let y = (self.line_top_y(line_idx) + cy).floor() as i32;
+        let pad = (4.0 * self.scale()).ceil() as i32;
+        let h = self.line_height.ceil() as i32 + 4;
+        RECT {
+            left: (x - pad).max(0),
+            top: (y - 2).max(0),
+            right: x + pad + 4,
+            bottom: y + h,
+        }
+    }
+
+    pub fn paint(&mut self, hwnd: HWND, rect: RECT, focused: bool, editor: &Editor) {
         let Some(rt) = self.ensure_target(hwnd, rect) else {
             return;
         };
         let palette = ThemePalette::for_mode(self.dark);
+        if !self.ensure_brushes(&rt, &palette) {
+            return;
+        }
+        let is_empty = editor.is_empty();
+        let line_count = editor.line_count();
+        self.heights.resize(line_count.max(1), self.line_height);
+
         let view_h = (rect.bottom - rect.top).max(1) as f32;
         let max_scroll = (self.heights.total_height() + self.inset_y * 2.0 - view_h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
@@ -365,22 +541,9 @@ impl EditorRenderer {
             rt.BeginDraw();
             rt.Clear(Some(&color_f(palette.background, 1.0)));
 
-            let Ok(fg_brush): windows::core::Result<ID2D1SolidColorBrush> =
-                rt.CreateSolidColorBrush(&color_f(palette.foreground, 1.0), None)
-            else {
-                let _ = rt.EndDraw(None, None);
-                return;
-            };
-            let accent_brush = rt.CreateSolidColorBrush(&color_f(palette.accent, 1.0), None).ok();
-            let sel_brush = rt.CreateSolidColorBrush(&color_f(palette.selection_bg, 0.85), None).ok();
-            let match_brush = rt.CreateSolidColorBrush(&color_f(palette.search_match_bg, 0.85), None).ok();
-            let active_match_brush = rt.CreateSolidColorBrush(&color_f(palette.search_active_bg, 0.92), None).ok();
-            let code_bg_brush = rt.CreateSolidColorBrush(&color_f(palette.inline_code_bg, 1.0), None).ok();
-            let err_brush = rt.CreateSolidColorBrush(&color_f(palette.error_underline, 1.0), None).ok();
-            let placeholder_brush = rt.CreateSolidColorBrush(&color_f(palette.placeholder, 1.0), None).ok();
-
             if is_empty {
-                if let (Some(fmt), Some(brush)) = (&self.prose_format, &placeholder_brush) {
+                let brushes = self.brushes.as_ref().unwrap();
+                if let (Some(fmt), Some(brush)) = (&self.prose_format, &brushes.placeholder) {
                     let ph: Vec<u16> = "输入或粘贴文本…".encode_utf16().collect();
                     let box_rect = D2D_RECT_F {
                         left: self.inset_x,
@@ -388,10 +551,17 @@ impl EditorRenderer {
                         right: self.inset_x + self.wrap_width,
                         bottom: self.inset_y + self.line_height,
                     };
-                    rt.DrawText(&ph, fmt, &box_rect, brush, Default::default(), Default::default());
+                    rt.DrawText(
+                        &ph,
+                        fmt,
+                        &box_rect,
+                        brush,
+                        Default::default(),
+                        Default::default(),
+                    );
                 }
                 if focused && self.caret_visible {
-                    if let Some(ref brush) = accent_brush {
+                    if let Some(ref brush) = brushes.accent {
                         let bar = D2D_RECT_F {
                             left: self.inset_x,
                             top: self.inset_y + 2.0,
@@ -405,62 +575,110 @@ impl EditorRenderer {
                 return;
             }
 
-            let start_line = self.heights.line_at_y((self.scroll_y - self.inset_y - self.line_height).max(0.0));
+            let start_line = self
+                .heights
+                .line_at_y((self.scroll_y - self.inset_y - self.line_height).max(0.0));
             let end_line = self
                 .heights
                 .line_at_y(self.scroll_y + view_h + self.line_height)
                 .min(line_count.saturating_sub(1));
 
             for line_idx in start_line..=end_line {
-                let snap = snapshot_fn(line_idx);
-                let Some(layout) = self.build_line_layout(&rt, &snap, &palette) else {
+                let Some(cached) = self.ensure_line_layout(editor, line_idx) else {
                     continue;
                 };
                 let top_y = self.inset_y + self.heights.prefix_sum(line_idx) - self.scroll_y;
+                if top_y > view_h {
+                    break;
+                }
+                if top_y + cached.height < 0.0 {
+                    continue;
+                }
                 let origin = D2D_POINT_2F {
                     x: self.inset_x,
                     y: top_y,
                 };
 
-                // Inline code subtle background
-                if let Some(ref brush) = code_bg_brush {
-                    for run in &snap.runs {
-                        if run.flags & RUN_FLAG_INLINE_CODE_BG != 0 {
-                            self.fill_range(&rt, &layout, origin, run.start_utf16, run.len_utf16, brush);
+                editor.line_overlays(
+                    line_idx,
+                    &mut self.sel_scratch,
+                    &mut self.match_scratch,
+                    &mut self.caret_scratch,
+                );
+
+                let brushes = self.brushes.as_ref().unwrap();
+
+                // 1. Inline code subtle background
+                if !cached.inline_code_runs.is_empty() {
+                    if let Some(ref brush) = brushes.code_bg {
+                        for run in &cached.inline_code_runs {
+                            Self::fill_range(
+                                &rt,
+                                &cached.layout,
+                                origin,
+                                run.start,
+                                run.len,
+                                self.line_height,
+                                brush,
+                            );
                         }
                     }
                 }
 
-                // Search matches
-                for (mr, is_active) in &snap.search_matches {
-                    let b = if *is_active {
-                        active_match_brush.as_ref()
+                // 2. Search matches
+                for &(mr, is_active) in &self.match_scratch {
+                    let b = if is_active {
+                        brushes.search_active.as_ref()
                     } else {
-                        match_brush.as_ref()
+                        brushes.search_match.as_ref()
                     };
                     if let Some(brush) = b {
-                        self.fill_range(&rt, &layout, origin, mr.start, mr.len, brush);
+                        Self::fill_range(
+                            &rt,
+                            &cached.layout,
+                            origin,
+                            mr.start,
+                            mr.len,
+                            self.line_height,
+                            brush,
+                        );
                     }
                 }
 
-                // Selection ranges
-                if let Some(ref brush) = sel_brush {
-                    for sr in &snap.selections {
-                        self.fill_range(&rt, &layout, origin, sr.start, sr.len, brush);
+                // 3. Selection ranges
+                if let Some(ref brush) = brushes.sel {
+                    for sr in &self.sel_scratch {
+                        Self::fill_range(
+                            &rt,
+                            &cached.layout,
+                            origin,
+                            sr.start,
+                            sr.len,
+                            self.line_height,
+                            brush,
+                        );
                     }
                 }
 
-                // Single-pass ClearType dual-font colored text!
-                rt.DrawTextLayout(origin, &layout, &fg_brush, Default::default());
+                // 4. Single-pass ClearType dual-font colored text!
+                rt.DrawTextLayout(origin, &cached.layout, &brushes.fg, Default::default());
 
-                // Error underlines
-                if let Some(ref brush) = err_brush {
-                    for run in &snap.runs {
-                        if run.flags & RUN_FLAG_ERROR_SQUIGGLE != 0 {
+                // 5. Error underlines
+                if !cached.error_runs.is_empty() {
+                    if let Some(ref brush) = brushes.err {
+                        for run in &cached.error_runs {
                             let mut metrics = [DWRITE_HIT_TEST_METRICS::default(); 8];
                             let mut actual = 0u32;
-                            if layout
-                                .HitTestTextRange(run.start_utf16, run.len_utf16, origin.x, origin.y, Some(&mut metrics), &mut actual)
+                            if cached
+                                .layout
+                                .HitTestTextRange(
+                                    run.start,
+                                    run.len,
+                                    origin.x,
+                                    origin.y,
+                                    Some(&mut metrics),
+                                    &mut actual,
+                                )
                                 .is_ok()
                             {
                                 for m in metrics.iter().take(actual as usize) {
@@ -477,21 +695,37 @@ impl EditorRenderer {
                     }
                 }
 
-                // Multi-cursors & mirrored IME composition preview
-                for caret in &snap.carets {
+                // 6. Multi-cursors & mirrored IME composition preview
+                for caret in &self.caret_scratch {
                     let mut x = 0.0f32;
                     let mut y = 0.0f32;
                     let mut hm = DWRITE_HIT_TEST_METRICS::default();
-                    let _ = layout.HitTestTextPosition(caret.utf16_col, false, &mut x, &mut y, &mut hm);
+                    let _ = cached.layout.HitTestTextPosition(
+                        caret.utf16_col,
+                        false,
+                        &mut x,
+                        &mut y,
+                        &mut hm,
+                    );
                     let cx = origin.x + x;
                     let cy = origin.y + y;
                     let mut caret_x = cx;
                     let mut show_caret = true;
 
-                    if let (Some(ref comp), Some(fmt)) = (&caret.composition_text, &self.prose_format) {
+                    let comp_fmt = if cached.is_mono_line {
+                        self.mono_format.as_ref().or(self.prose_format.as_ref())
+                    } else {
+                        self.prose_format.as_ref()
+                    };
+                    if let (Some(ref comp), Some(fmt)) = (&caret.composition_text, comp_fmt) {
                         let cu: Vec<u16> = comp.encode_utf16().collect();
                         if !cu.is_empty() {
-                            if let Ok(comp_layout) = self.dwrite_factory.CreateTextLayout(&cu, fmt, 1000.0, self.line_height) {
+                            if let Ok(comp_layout) = self.dwrite_factory.CreateTextLayout(
+                                &cu,
+                                fmt,
+                                1000.0,
+                                self.line_height,
+                            ) {
                                 let _ = comp_layout.SetUnderline(
                                     true,
                                     DWRITE_TEXT_RANGE {
@@ -499,20 +733,23 @@ impl EditorRenderer {
                                         length: cu.len() as u32,
                                     },
                                 );
-                                let sel_start = caret.composition_sel_utf16.start.min(cu.len()) as u32;
+                                let sel_start =
+                                    caret.composition_sel_utf16.start.min(cu.len()) as u32;
                                 let sel_end = caret
                                     .composition_sel_utf16
                                     .end
                                     .min(cu.len())
-                                    .max(sel_start as usize) as u32;
+                                    .max(sel_start as usize)
+                                    as u32;
                                 if sel_end > sel_start {
-                                    if let Some(ref brush) = sel_brush {
-                                        self.fill_range(
+                                    if let Some(ref brush) = brushes.sel {
+                                        Self::fill_range(
                                             &rt,
                                             &comp_layout,
                                             D2D_POINT_2F { x: cx, y: cy },
                                             sel_start,
                                             sel_end - sel_start,
+                                            self.line_height,
                                             brush,
                                         );
                                     }
@@ -522,7 +759,13 @@ impl EditorRenderer {
                                     let mut comp_y = 0.0f32;
                                     let mut comp_hm = DWRITE_HIT_TEST_METRICS::default();
                                     if comp_layout
-                                        .HitTestTextPosition(sel_start, false, &mut comp_x, &mut comp_y, &mut comp_hm)
+                                        .HitTestTextPosition(
+                                            sel_start,
+                                            false,
+                                            &mut comp_x,
+                                            &mut comp_y,
+                                            &mut comp_hm,
+                                        )
                                         .is_ok()
                                     {
                                         caret_x = cx + comp_x;
@@ -531,7 +774,7 @@ impl EditorRenderer {
                                 rt.DrawTextLayout(
                                     D2D_POINT_2F { x: cx, y: cy },
                                     &comp_layout,
-                                    &fg_brush,
+                                    &brushes.fg,
                                     Default::default(),
                                 );
                             }
@@ -539,7 +782,7 @@ impl EditorRenderer {
                     }
 
                     if focused && self.caret_visible && show_caret {
-                        if let Some(ref brush) = accent_brush {
+                        if let Some(ref brush) = brushes.accent {
                             let bar_w = if caret.is_primary { 2.0 } else { 1.5 } * self.scale();
                             let bar = D2D_RECT_F {
                                 left: caret_x,
@@ -554,26 +797,34 @@ impl EditorRenderer {
             }
 
             if rt.EndDraw(None, None).is_err() {
-                // Device lost — drop target AND cached layouts holding stale brushes (B7).
                 self.render_target = None;
+                self.brushes = None;
                 self.cache.clear();
+                self.version_pool.clear();
             }
         }
     }
 
     unsafe fn fill_range(
-        &self,
         rt: &ID2D1HwndRenderTarget,
         layout: &IDWriteTextLayout,
         origin: D2D_POINT_2F,
         start: u32,
         len: u32,
+        line_height: f32,
         brush: &ID2D1SolidColorBrush,
     ) {
         let mut metrics = [DWRITE_HIT_TEST_METRICS::default(); 16];
         let mut actual = 0u32;
         if layout
-            .HitTestTextRange(start, len, origin.x, origin.y, Some(&mut metrics), &mut actual)
+            .HitTestTextRange(
+                start,
+                len,
+                origin.x,
+                origin.y,
+                Some(&mut metrics),
+                &mut actual,
+            )
             .is_ok()
         {
             for m in metrics.iter().take(actual as usize) {
@@ -581,7 +832,7 @@ impl EditorRenderer {
                     left: m.left,
                     top: m.top,
                     right: m.left + m.width.max(2.0),
-                    bottom: m.top + m.height.max(self.line_height),
+                    bottom: m.top + m.height.max(line_height),
                 };
                 rt.FillRectangle(&r, brush);
             }
@@ -592,7 +843,6 @@ impl EditorRenderer {
         self.heights.total_height()
     }
 
-    /// Scrolls the viewport minimally so the primary caret stays visible (A1, R3).
     pub fn ensure_caret_visible(&mut self, line_idx: usize, col_u16: u32, view_h: f32) {
         let (_, cy) = self.caret_pos_in_line(line_idx, col_u16);
         let top = self.inset_y + self.heights.prefix_sum(line_idx) + cy;
@@ -607,7 +857,8 @@ impl EditorRenderer {
     }
 
     pub fn line_at_view_y(&self, view_y: f32) -> usize {
-        self.heights.line_at_y((view_y + self.scroll_y - self.inset_y).max(0.0))
+        self.heights
+            .line_at_y((view_y + self.scroll_y - self.inset_y).max(0.0))
     }
 
     pub fn line_top_y(&self, line_idx: usize) -> f32 {

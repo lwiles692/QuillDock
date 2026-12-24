@@ -8,15 +8,16 @@ edition = "2021"
 license = "MIT"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true
-opt-level = "s"
+opt-level = 3
 
 [workspace.dependencies]
 ropey = "1.6"
 unicode-segmentation = "1.12"
 streaming-iterator = "0.1"
+memchr = "2.7"
 regex = "1.11"
 crc32fast = "1.4"
 proptest = "1.5"

@@ -101,9 +101,9 @@ const ID_JSON_BASE: usize = 100;
 const ID_SQL_BASE: usize = 110;
 const TRAY_EVENT: u32 = WM_APP + 5;
 pub const REOPEN_MSG: u32 = WM_APP + 6;
+const ASYNC_HIGHLIGHT_READY_MSG: u32 = WM_APP + 10;
 const TIMER_CARET: usize = 1;
 const TIMER_DRAFT: usize = 2;
-const TIMER_ASYNC: usize = 3;
 const TIMER_STATUS: usize = 4;
 const TIMER_AUTO_UPDATE: usize = 5;
 
@@ -191,6 +191,8 @@ pub struct AppState {
     pub status_is_error: bool,
     pub dragging: bool,
     pub composing: bool,
+    pub caret_timer_active: bool,
+    pub draft_timer_active: bool,
     pub pending_high_surrogate: Option<u16>,
     pub available_update: Option<ReleaseInfo>,
     pub update_checking: bool,
@@ -209,6 +211,7 @@ impl AppState {
     fn update_theme(&mut self) {
         self.dark = detect_dark_theme();
         self.renderer.dark = self.dark;
+        self.renderer.invalidate_theme_or_fonts(self.editor.line_count());
         let dark_flag = self.dark as i32;
         unsafe {
             let _ = DwmSetWindowAttribute(
@@ -416,7 +419,29 @@ impl AppState {
         self.sync_ui_state();
     }
 
+    fn set_caret_timer_active(&mut self, active: bool) {
+        if active {
+            if !self.caret_timer_active {
+                unsafe { SetTimer(self.frame, TIMER_CARET, 530, None) };
+                self.caret_timer_active = true;
+            }
+        } else if self.caret_timer_active {
+            unsafe {
+                let _ = KillTimer(self.frame, TIMER_CARET);
+            }
+            self.caret_timer_active = false;
+        }
+    }
+
+    fn arm_draft_timer_if_needed(&mut self) {
+        if self.editor.is_draft_dirty() && !self.draft_timer_active {
+            unsafe { SetTimer(self.frame, TIMER_DRAFT, 850, None) };
+            self.draft_timer_active = true;
+        }
+    }
+
     fn sync_ui_state(&mut self) {
+        self.arm_draft_timer_if_needed();
         unsafe {
             let mut rect = RECT::default();
             let _ = GetClientRect(self.editor_hwnd, &mut rect);
@@ -515,12 +540,23 @@ impl AppState {
             let _ = SetFocus(self.editor_hwnd);
         }
         self.renderer.caret_visible = true;
+        self.set_caret_timer_active(true);
     }
 
     fn hide(&mut self) {
         self.composing = false;
         self.pending_high_surrogate = None;
         self.editor.ime_cancel();
+        self.set_caret_timer_active(false);
+        if self.draft_timer_active {
+            unsafe {
+                let _ = KillTimer(self.frame, TIMER_DRAFT);
+            }
+            self.draft_timer_active = false;
+        }
+        if self.editor.is_draft_dirty() {
+            self.editor.tick_draft(0);
+        }
         let mut cur = RECT::default();
         unsafe {
             if GetWindowRect(self.frame, &mut cur).is_ok() {
@@ -1248,9 +1284,7 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 let mut rect = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rect);
                 let focused = GetForegroundWindow() == st.frame;
-                let empty = st.editor.is_empty();
-                let lines = st.editor.line_count();
-                st.renderer.paint(hwnd, rect, empty, lines, focused, |idx| st.editor.line_snapshot(idx));
+                st.renderer.paint(hwnd, rect, focused, &st.editor);
             });
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
@@ -1288,6 +1322,7 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 st.composing = false;
                 st.pending_high_surrogate = None;
                 st.editor.ime_cancel();
+                st.set_caret_timer_active(false);
                 let _ = InvalidateRect(hwnd, None, false);
             });
             LRESULT(0)
@@ -1616,21 +1651,21 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                         st.editor.command(Command::ZoomIn);
                         st.renderer.font_size = st.editor.font_size;
                         st.renderer.rebuild_formats();
-                        st.renderer.invalidate_lines(st.editor.line_count());
+                        st.renderer.invalidate_theme_or_fonts(st.editor.line_count());
                         st.sync_ui_state();
                     }
                     0xBD | 0x6D if ctrl => {
                         st.editor.command(Command::ZoomOut);
                         st.renderer.font_size = st.editor.font_size;
                         st.renderer.rebuild_formats();
-                        st.renderer.invalidate_lines(st.editor.line_count());
+                        st.renderer.invalidate_theme_or_fonts(st.editor.line_count());
                         st.sync_ui_state();
                     }
                     b if ctrl && b == '0' as u32 => {
                         st.editor.command(Command::ZoomReset);
                         st.renderer.font_size = st.editor.font_size;
                         st.renderer.rebuild_formats();
-                        st.renderer.invalidate_lines(st.editor.line_count());
+                        st.renderer.invalidate_theme_or_fonts(st.editor.line_count());
                         st.sync_ui_state();
                     }
                     _ => {}
@@ -1836,7 +1871,16 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             )
             .unwrap();
 
-            let editor = Editor::new(draft_file_path(), None);
+            let hwnd_raw = hwnd.0 as isize;
+            let on_async_ready: quill_core::AsyncReadyCallback = Arc::new(move || unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    ASYNC_HIGHLIGHT_READY_MSG,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            });
+            let editor = Editor::new(draft_file_path(), Some(on_async_ready));
             let mut renderer = EditorRenderer::new().expect("Direct2D/DirectWrite init failed");
             renderer.dpi = dpi;
             renderer.rebuild_formats();
@@ -1871,6 +1915,8 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 status_is_error: false,
                 dragging: false,
                 composing: false,
+                caret_timer_active: false,
+                draft_timer_active: false,
                 pending_high_surrogate: None,
                 available_update: None,
                 update_checking: false,
@@ -1890,9 +1936,7 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             if state.editor.restored_from_crash {
                 state.show_status("已恢复上次异常中断前的草稿".to_string(), false, true);
             }
-            SetTimer(hwnd, TIMER_CARET, 530, None);
-            SetTimer(hwnd, TIMER_DRAFT, 900, None);
-            SetTimer(hwnd, TIMER_ASYNC, 60, None);
+            state.set_caret_timer_active(true);
             if updater::should_run_startup_check() {
                 SetTimer(hwnd, TIMER_AUTO_UPDATE, 3000, None);
             }
@@ -1904,16 +1948,23 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
         WM_TIMER => {
             with_state(|st| match wparam.0 {
                 TIMER_CARET => {
+                    if !IsWindowVisible(st.frame).as_bool() || GetForegroundWindow() != st.frame {
+                        return;
+                    }
                     st.renderer.caret_visible = !st.renderer.caret_visible;
-                    let _ = InvalidateRect(st.editor_hwnd, None, false);
+                    if !st.composing && !st.editor.is_empty() && st.editor.selections.ranges.len() <= 1 {
+                        let (line, col_u16) = st.primary_line_col_u16();
+                        let caret_rect = st.renderer.caret_dirty_rect(line, col_u16);
+                        let _ = InvalidateRect(st.editor_hwnd, Some(&caret_rect), false);
+                    } else {
+                        let _ = InvalidateRect(st.editor_hwnd, None, false);
+                    }
                 }
                 TIMER_DRAFT => {
                     st.editor.tick_draft(800);
-                }
-                TIMER_ASYNC => {
-                    if st.editor.poll_async() != 0 {
-                        st.renderer.invalidate_lines(st.editor.line_count());
-                        let _ = InvalidateRect(st.editor_hwnd, None, false);
+                    if !st.editor.is_draft_dirty() {
+                        let _ = KillTimer(hwnd, TIMER_DRAFT);
+                        st.draft_timer_active = false;
                     }
                 }
                 TIMER_STATUS => {
@@ -2020,6 +2071,15 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             });
             LRESULT(0)
         }
+        ASYNC_HIGHLIGHT_READY_MSG => {
+            with_state(|st| {
+                if st.editor.poll_async() != 0 {
+                    st.renderer.invalidate_lines(st.editor.line_count());
+                    let _ = InvalidateRect(st.editor_hwnd, None, false);
+                }
+            });
+            LRESULT(0)
+        }
         REOPEN_MSG => {
             with_state(|st| st.show_on_active_monitor());
             LRESULT(0)
@@ -2044,6 +2104,8 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
         }
         WM_SETFOCUS => {
             with_state(|st| {
+                st.set_caret_timer_active(true);
+                st.renderer.caret_visible = true;
                 let _ = SetFocus(st.editor_hwnd);
             });
             LRESULT(0)

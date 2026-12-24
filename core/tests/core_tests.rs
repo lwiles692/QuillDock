@@ -801,6 +801,33 @@ fn update_sha256_vectors_and_sums_verification() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn incremental_highlight_matches_fresh_parse_and_line_versions_track_edits() {
+    let mut ed = Editor::new(None, None);
+    let doc = "## 标题\n请检查 `inline_code`：\n\n```ts\nexport function calc(a: number, b: number): number {\n  const total = a + b;\n  return total * 2;\n}\n```\n\n```rust\npub fn check(x: Option<u32>) -> bool {\n    x.is_some()\n}\n```\n";
+    ed.paste(doc);
+    ed.highlighter.parse_sync(ed.buffer.rope());
+    let v_line1_before = ed.line_version(1);
+    let v_line5_before = ed.line_version(5);
+    let v_line12_before = ed.line_version(12);
+
+    // Edit inside TS block (line 5) -> line 1 and Rust line 12 keep exact same content/style version!
+    let ts_pos = doc.find("a + b").unwrap() + 4;
+    ed.selections = quill_core::SelectionSet::single(ts_pos);
+    ed.insert_text(" + 10");
+    assert_eq!(ed.line_version(1), v_line1_before);
+    assert_ne!(ed.line_version(5), v_line5_before);
+    assert_eq!(ed.line_version(12), v_line12_before);
+
+    // Compare incremental snapshot against a completely fresh editor parse of the resulting text.
+    let current = ed.export_all(false);
+    let mut fresh = Editor::new(None, None);
+    fresh.paste(&current);
+    fresh.highlighter.parse_sync(fresh.buffer.rope());
+    assert_eq!(ed.highlighter.snapshot.blocks, fresh.highlighter.snapshot.blocks);
+    assert_eq!(ed.highlighter.snapshot.spans, fresh.highlighter.snapshot.spans);
+}
+
 proptest! {
     #[test]
     fn random_edits_undo_redo_are_exact(

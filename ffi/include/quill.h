@@ -204,6 +204,15 @@ typedef struct {
 } QdLineView;
 
 typedef struct {
+    const QdUtf16Range *selections;
+    size_t selections_len;
+    const QdSearchMatch *search_matches;
+    size_t search_matches_len;
+    const QdCaretView *carets;
+    size_t carets_len;
+} QdLineOverlays;
+
+typedef struct {
     size_t line;
     uint32_t utf16_col;
     uint32_t _pad;
@@ -264,6 +273,7 @@ QdEditor *qd_editor_new(const char *draft_path_utf8, QdAsyncCallback on_async_re
 void qd_editor_free(QdEditor *ed, bool clean_exit);
 uint32_t qd_editor_poll_async(QdEditor *ed);
 bool qd_editor_restored_from_crash(const QdEditor *ed);
+bool qd_editor_is_draft_dirty(const QdEditor *ed);
 bool qd_editor_tick_draft(QdEditor *ed, uint64_t debounce_ms);
 
 /* Basic metadata */
@@ -306,6 +316,8 @@ char *qd_editor_virtual_utf16_slice_utf8(const QdEditor *ed, size_t start_u16, s
                                          size_t *out_len);
 
 /* Viewport line snapshot (pull only visible lines) */
+uint64_t qd_editor_line_version(const QdEditor *ed, size_t line_index);
+bool qd_editor_line_overlays(QdEditor *ed, size_t line_index, QdLineOverlays *out);
 bool qd_editor_line_snapshot(const QdEditor *ed, size_t line_index, QdLineView *out);
 void qd_line_view_free(QdLineView *view);
 

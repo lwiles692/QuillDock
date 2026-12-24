@@ -10,6 +10,7 @@ pub struct Selection {
 }
 
 impl Selection {
+    #[inline]
     pub fn caret(pos: usize) -> Self {
         Self {
             anchor: pos,
@@ -18,6 +19,7 @@ impl Selection {
         }
     }
 
+    #[inline]
     pub fn new(anchor: usize, head: usize) -> Self {
         Self {
             anchor,
@@ -26,6 +28,7 @@ impl Selection {
         }
     }
 
+    #[inline]
     pub fn with_sticky(anchor: usize, head: usize, sticky_x: Option<f32>) -> Self {
         Self {
             anchor,
@@ -34,24 +37,38 @@ impl Selection {
         }
     }
 
+    #[inline]
     pub fn start(&self) -> usize {
         self.anchor.min(self.head)
     }
 
+    #[inline]
     pub fn end(&self) -> usize {
         self.anchor.max(self.head)
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.anchor == self.head
     }
 
+    #[inline]
     pub fn range(&self) -> Range<usize> {
         self.start()..self.end()
     }
 
+    #[inline]
     pub fn is_reversed(&self) -> bool {
         self.head < self.anchor
+    }
+}
+
+#[inline]
+fn selections_overlap(last: &Selection, sel: &Selection) -> bool {
+    if last.is_empty() && sel.is_empty() {
+        sel.start() == last.start()
+    } else {
+        sel.start() < last.end() || (last.is_empty() && sel.start() == last.start())
     }
 }
 
@@ -69,6 +86,7 @@ impl Default for SelectionSet {
 }
 
 impl SelectionSet {
+    #[inline]
     pub fn single(pos: usize) -> Self {
         Self {
             ranges: vec![Selection::caret(pos)],
@@ -76,6 +94,7 @@ impl SelectionSet {
         }
     }
 
+    #[inline]
     pub fn from_range(anchor: usize, head: usize) -> Self {
         Self {
             ranges: vec![Selection::new(anchor, head)],
@@ -87,7 +106,23 @@ impl SelectionSet {
         if ranges.is_empty() {
             return Self::single(0);
         }
+        if ranges.len() == 1 {
+            return Self { ranges, primary: 0 };
+        }
         let primary_idx = primary.min(ranges.len() - 1);
+
+        // Zero-allocation fast path when already strictly sorted and non-overlapping (99% of multi-cursor ops).
+        let already_clean = ranges.windows(2).all(|w| {
+            (w[0].start(), w[0].end()) <= (w[1].start(), w[1].end())
+                && !selections_overlap(&w[0], &w[1])
+        });
+        if already_clean {
+            return Self {
+                ranges,
+                primary: primary_idx,
+            };
+        }
+
         let mut tagged: Vec<(Selection, bool)> = ranges
             .drain(..)
             .enumerate()
@@ -100,12 +135,7 @@ impl SelectionSet {
 
         for (sel, is_primary) in tagged {
             if let Some(last) = merged.last_mut() {
-                let overlaps = if last.is_empty() && sel.is_empty() {
-                    sel.start() == last.start()
-                } else {
-                    sel.start() < last.end() || (last.is_empty() && sel.start() == last.start())
-                };
-                if overlaps {
+                if selections_overlap(last, &sel) {
                     let s = last.start().min(sel.start());
                     let e = last.end().max(sel.end());
                     let rev = if is_primary {
@@ -143,17 +173,27 @@ impl SelectionSet {
     }
 
     pub fn normalized(mut self, buf: &TextBuffer) -> Self {
-        for s in &mut self.ranges {
-            s.anchor = buf.clamp_to_grapheme(s.anchor);
-            s.head = buf.clamp_to_grapheme(s.head);
+        let len = buf.len_bytes();
+        if buf.is_ascii_only() {
+            for s in &mut self.ranges {
+                s.anchor = s.anchor.min(len);
+                s.head = s.head.min(len);
+            }
+        } else {
+            for s in &mut self.ranges {
+                s.anchor = buf.clamp_to_grapheme(s.anchor);
+                s.head = buf.clamp_to_grapheme(s.head);
+            }
         }
         Self::from_ranges(self.ranges, self.primary)
     }
 
+    #[inline]
     pub fn primary_sel(&self) -> Selection {
         self.ranges[self.primary.min(self.ranges.len() - 1)]
     }
 
+    #[inline]
     pub fn is_multi(&self) -> bool {
         self.ranges.len() > 1
     }
