@@ -1,0 +1,128 @@
+workflows:
+  macos-release:
+    name: macOS Release (Apple Silicon)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      groups:
+        # Create this group in Codemagic UI (App settings -> Environment variables):
+        # Required: GITHUB_TOKEN (GitHub PAT with Contents: Read & write on lwiles692/QuillDock)
+        # Optional (for Developer ID signing): MACOS_CERT_BASE64, MACOS_CERT_PASSWORD, MACOS_SIGN_IDENTITY
+        - quilldock_release
+      vars:
+        GITHUB_REPOSITORY: "lwiles692/QuillDock"
+        MACOSX_DEPLOYMENT_TARGET: "13.0"
+        CARGO_TERM_COLOR: "always"
+    cache:
+      cache_paths:
+        - $HOME/.cargo/registry/cache
+        - $HOME/.cargo/registry/index
+        - $HOME/.cargo/git/db
+        - $CM_BUILD_DIR/target
+    triggering:
+      events:
+        - tag
+      tag_patterns:
+        - pattern: 'v*'
+          include: true
+      cancel_previous_builds: false
+    scripts:
+      - name: Resolve version and release tag
+        script: |
+          set -euo pipefail
+          FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [[ -n "${CM_TAG:-}" ]]; then
+            RELEASE_TAG="${CM_TAG}"
+            APP_VERSION="${CM_TAG#v}"
+            if [[ "${APP_VERSION}" != "${FILE_VERSION}" ]]; then
+              echo "Warning: tag version (${APP_VERSION}) differs from VERSION file (${FILE_VERSION})." >&2
+            fi
+          else
+            RELEASE_TAG=""
+            APP_VERSION="${FILE_VERSION}"
+          fi
+          echo "APP_VERSION=${APP_VERSION}" >> "$CM_ENV"
+          echo "RELEASE_TAG=${RELEASE_TAG}" >> "$CM_ENV"
+          echo "Resolved APP_VERSION=${APP_VERSION} RELEASE_TAG=${RELEASE_TAG:-<none>}"
+
+      - name: Install Rust toolchain
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain stable --profile minimal --target aarch64-apple-darwin
+          fi
+          rustup target add aarch64-apple-darwin
+          echo "PATH=$HOME/.cargo/bin:$PATH" >> "$CM_ENV"
+          rustc --version
+          cargo --version
+
+      - name: Build Apple Silicon app
+        script: |
+          set -euo pipefail
+          ./script/build_and_run.sh --build
+
+      - name: Run macOS E2E checks
+        script: |
+          set -euo pipefail
+          ./script/build_and_run.sh --test
+
+      - name: Optional Developer ID sign
+        script: |
+          set -euo pipefail
+          if [[ -z "${MACOS_CERT_BASE64:-}" || -z "${MACOS_SIGN_IDENTITY:-}" ]]; then
+            echo "No signing certificate configured; keeping ad-hoc signature."
+            exit 0
+          fi
+          SIGN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/quill-sign.XXXXXX")"
+          KEYCHAIN="${SIGN_DIR}/quill-sign.keychain-db"
+          CERT="${SIGN_DIR}/quill-cert.p12"
+          cleanup() {
+            security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
+            rm -rf "$SIGN_DIR"
+          }
+          trap cleanup EXIT
+
+          KEYCHAIN_PASS="$(uuidgen)"
+          printf '%s' "$MACOS_CERT_BASE64" | base64 --decode > "$CERT"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security import "$CERT" -k "$KEYCHAIN" -P "${MACOS_CERT_PASSWORD:-}" -T /usr/bin/codesign
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN"
+          codesign --force --options runtime --sign "$MACOS_SIGN_IDENTITY" --deep dist/QuillDock.app
+          codesign --verify --strict dist/QuillDock.app
+
+      - name: Package DMG installer
+        script: |
+          set -euo pipefail
+          ./script/package-mac.sh "${APP_VERSION}"
+          DMG_PATH="dist/QuillDock-${APP_VERSION}-macOS-arm64.dmg"
+          test -f "$DMG_PATH"
+          ls -lh "$DMG_PATH"
+          shasum -a 256 "$DMG_PATH"
+
+      - name: Publish DMG to GitHub Release
+        script: |
+          set -euo pipefail
+          if [[ -z "${RELEASE_TAG:-}" ]]; then
+            echo "Not a tag build (CM_TAG is unset); skipping GitHub Release publish."
+            exit 0
+          fi
+          if [[ -z "${GITHUB_TOKEN:-}" && -z "${GH_TOKEN:-}" ]]; then
+            echo "Error: GITHUB_TOKEN is not set. Add it to the 'quilldock_release' variable group in Codemagic." >&2
+            exit 1
+          fi
+          if ! command -v gh >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install gh
+          fi
+          ./script/publish-github-release.sh \
+            "${RELEASE_TAG}" \
+            "${GITHUB_REPOSITORY}" \
+            "dist/QuillDock-${APP_VERSION}-macOS-arm64.dmg"
+    artifacts:
+      - dist/QuillDock-*-macOS-arm64.dmg
+      - .build/checks.log

@@ -24,6 +24,9 @@ jobs:
         with:
           components: clippy
 
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
       - name: Test quill-core and quill-ffi
         run: cargo test -p quill-core -p quill-ffi
 
@@ -33,67 +36,9 @@ jobs:
       - name: Verify C ABI header
         run: clang -std=c17 -Wall -Wextra -Werror -fsyntax-only ffi/include/quill.h
 
-  macos:
-    name: macOS (Apple Silicon)
-    runs-on: macos-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-
-      - name: Resolve version
-        id: version
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
-            echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "value=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Build Apple Silicon app
-        run: ./script/build_and_run.sh --build
-
-      - name: Run macOS E2E checks
-        run: ./script/build_and_run.sh --test
-
-      - name: Optional Developer ID sign
-        env:
-          MACOS_CERT_BASE64: ${{ secrets.MACOS_CERT_BASE64 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-        run: |
-          if [[ -z "${MACOS_CERT_BASE64:-}" || -z "${MACOS_SIGN_IDENTITY:-}" ]]; then
-            echo "No signing certificate configured; keeping ad-hoc signature."
-            exit 0
-          fi
-          KEYCHAIN="$RUNNER_TEMP/quill-sign.keychain-db"
-          CERT="$RUNNER_TEMP/quill-cert.p12"
-          KEYCHAIN_PASS="$(uuidgen)"
-          echo "$MACOS_CERT_BASE64" | base64 --decode > "$CERT"
-          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
-          security import "$CERT" -k "$KEYCHAIN" -P "${MACOS_CERT_PASSWORD:-}" -T /usr/bin/codesign
-          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN"
-          codesign --force --options runtime --sign "$MACOS_SIGN_IDENTITY" --deep dist/QuillDock.app
-          codesign --verify --strict dist/QuillDock.app
-          rm -f "$CERT" "$KEYCHAIN"
-
-      - name: Package DMG installer
-        run: ./script/package-mac.sh "${{ steps.version.outputs.value }}"
-
-      - name: Upload macOS installer
-        uses: actions/upload-artifact@v7
-        with:
-          name: QuillDock-macOS-arm64
-          path: dist/QuillDock-${{ steps.version.outputs.value }}-macOS-arm64.dmg
-          if-no-files-found: error
+  # macOS Apple Silicon builds, E2E checks, DMG packaging, and GitHub Release
+  # uploads are handled by Codemagic (see codemagic.yaml) to avoid GitHub
+  # Actions macOS runner queue delays.
 
   windows:
     name: Windows (${{ matrix.arch }})
@@ -115,6 +60,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
           components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
 
       - name: Resolve version
         id: version
@@ -153,7 +103,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [core-tests, macos, windows]
+    needs: [core-tests, windows]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
@@ -171,49 +121,15 @@ jobs:
           path: release-artifacts
           merge-multiple: true
 
-      - name: Verify packages and generate SHA256 checksums
-        working-directory: release-artifacts
+      - name: Verify packages and publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
-          files=(QuillDock-*)
+          files=(release-artifacts/QuillDock-*)
           if [[ ${#files[@]} -eq 0 ]]; then
             echo "No release packages found." >&2
             exit 1
           fi
           ls -la "${files[@]}"
-          sha256sum "${files[@]}" > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Create or update GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          shopt -s nullglob
-          assets=(release-artifacts/*)
-          if [[ "$(git cat-file -t "refs/tags/${GITHUB_REF_NAME}" 2>/dev/null || true)" == "tag" ]]; then
-            tag_notes="$(git for-each-ref --format='%(contents)' "refs/tags/${GITHUB_REF_NAME}" | sed '/^[[:space:]]*$/{$d;}')"
-            if [[ -n "${tag_notes}" ]]; then
-              printf '%s\n' "${tag_notes}" > release-notes.md
-            fi
-          fi
-          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" "${assets[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
-            if [[ -s release-notes.md ]]; then
-              gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --notes-file release-notes.md
-            fi
-          else
-            args=(
-              --repo "${GITHUB_REPOSITORY}"
-              --verify-tag
-              --title "轻写 ${GITHUB_REF_NAME}"
-            )
-            if [[ -s release-notes.md ]]; then
-              args+=(--notes-file release-notes.md)
-            else
-              args+=(--generate-notes)
-            fi
-            if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
-              args+=(--prerelease)
-            fi
-            gh release create "${GITHUB_REF_NAME}" "${assets[@]}" "${args[@]}"
-          fi
+          ./script/publish-github-release.sh "${GITHUB_REF_NAME}" "${GITHUB_REPOSITORY}" "${files[@]}"
