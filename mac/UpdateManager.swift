@@ -17,6 +17,8 @@ enum UpdateUIState {
   case fetchingChecksums(UpdateRelease)
   case downloading(UpdateRelease, written: Int64, expected: Int64)
   case verifying(UpdateRelease)
+  case installing(UpdateRelease)
+  case readyToRelaunch(UpdateRelease)
   case verifiedOpened(UpdateRelease)
   case failed(UpdateRelease, message: String)
 }
@@ -50,6 +52,14 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     let expectedSHA256: String
   }
 
+  private struct StagedUpdate {
+    let release: UpdateRelease
+    let stagedAppURL: URL
+    let stageDirURL: URL
+    let targetAppURL: URL
+    let dmgURL: URL
+  }
+
   private let metaLock = NSLock()
   private var lockedMeta: ActiveDownloadMeta?
   private var lockedLastProgressTime: TimeInterval = 0
@@ -59,6 +69,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
   private var activeChecksumsTask: URLSessionDataTask?
   private var activeDownloadTask: URLSessionDownloadTask?
   private var activeDownloadRelease: UpdateRelease?
+  private var stagedUpdate: StagedUpdate?
   private var windowController: UpdateWindowController?
 
   var autoCheckEnabled: Bool {
@@ -99,7 +110,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
   override init() {
     self.currentVersion =
       (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
-      .trimmingCharacters(in: .whitespacesAndNewlines) ?? "2.1.1"
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? "2.1.2"
     #if arch(arm64)
       self.target = UInt8(QD_UPDATE_TARGET_MAC_ARM64)
     #else
@@ -267,7 +278,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
   }
 
   func presentUpdateWindow() {
-    guard let release = availableUpdate ?? activeDownloadRelease else { return }
+    guard let release = stagedUpdate?.release ?? availableUpdate ?? activeDownloadRelease else { return }
     NSApp.activate(ignoringOtherApps: true)
     let wc: UpdateWindowController
     if let existing = windowController {
@@ -281,13 +292,17 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         guard let self = self else { return }
         self.skippedVersion = rel.latestVersion
         self.availableUpdate = nil
+        self.clearStagedUpdate()
         self.onStateChanged?()
         self.windowController?.close()
       }
+      wc.onInstallAndRelaunch = { [weak self] in self?.applyStagedUpdateAndRelaunch() }
       wc.onQuitApp = { NSApp.terminate(nil) }
       windowController = wc
     }
-    if !isDownloading {
+    if let staged = stagedUpdate {
+      wc.render(state: .readyToRelaunch(staged.release))
+    } else if !isDownloading {
       wc.render(state: .available(release))
     }
     wc.presentCentered()
@@ -316,6 +331,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     downloadGeneration &+= 1
     let gen = downloadGeneration
     isDownloading = true
+    clearStagedUpdate()
     activeDownloadRelease = release
     activeChecksumsTask = nil
     activeDownloadTask = nil
@@ -432,7 +448,9 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     return dir
   }
 
-  private func cleanupStalePartFiles(keepingGeneration: UInt64? = nil) {
+  private func cleanupStalePartFiles(
+    keepingGeneration: UInt64? = nil, keepingStageDirName: String? = nil
+  ) {
     guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
     else { return }
     let dir = caches.appendingPathComponent("QuillDock/Updates", isDirectory: true)
@@ -442,11 +460,205 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         at: dir, includingPropertiesForKeys: nil, options: [])
     else { return }
     let keepSuffix = keepingGeneration.map { ".part.\($0)" }
-    for url in entries where url.lastPathComponent.contains(".part.") {
-      if let keepSuffix = keepSuffix, url.lastPathComponent.hasSuffix(keepSuffix) {
-        continue
+    for url in entries {
+      let name = url.lastPathComponent
+      if name.contains(".part.") {
+        if let keepSuffix = keepSuffix, name.hasSuffix(keepSuffix) {
+          continue
+        }
+        try? fm.removeItem(at: url)
+      } else if name.hasPrefix("mount-") || name.hasPrefix("staged-") {
+        if let activeStage = keepingStageDirName, name == activeStage {
+          continue
+        }
+        try? fm.removeItem(at: url)
       }
-      try? fm.removeItem(at: url)
+    }
+  }
+
+  private func clearStagedUpdate() {
+    if let staged = stagedUpdate {
+      stagedUpdate = nil
+      try? FileManager.default.removeItem(at: staged.stageDirURL)
+    }
+  }
+
+  private func runProcess(_ executable: String, arguments: [String]) -> Int32 {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: executable)
+    proc.arguments = arguments
+    proc.standardInput = FileHandle.nullDevice
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    do {
+      try proc.run()
+      proc.waitUntilExit()
+      return proc.terminationStatus
+    } catch {
+      return -1
+    }
+  }
+
+  private func resolveInstallTarget() -> URL? {
+    let bundleURL = Bundle.main.bundleURL.standardizedFileURL
+    guard bundleURL.pathExtension == "app" else { return nil }
+    let fm = FileManager.default
+    if bundleURL.path.contains("/AppTranslocation/") {
+      let appsDir = URL(fileURLWithPath: "/Applications", isDirectory: true)
+      guard fm.isWritableFile(atPath: appsDir.path) else { return nil }
+      let target = appsDir.appendingPathComponent("QuillDock.app")
+      if fm.fileExists(atPath: target.path) && !fm.isWritableFile(atPath: target.path) {
+        return nil
+      }
+      return target
+    }
+    let parentDir = bundleURL.deletingLastPathComponent()
+    guard fm.isWritableFile(atPath: parentDir.path),
+      fm.isWritableFile(atPath: bundleURL.path)
+    else {
+      return nil
+    }
+    return bundleURL
+  }
+
+  private func stageAppFromDMG(dmgURL: URL, cacheDir: URL, targetApp: URL, release: UpdateRelease)
+    -> StagedUpdate?
+  {
+    let fm = FileManager.default
+    let id = UUID().uuidString
+    let mountDir = cacheDir.appendingPathComponent("mount-\(id)", isDirectory: true)
+    let stageDir = cacheDir.appendingPathComponent("staged-\(id)", isDirectory: true)
+    do {
+      try fm.createDirectory(at: mountDir, withIntermediateDirectories: true)
+      try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+    } catch {
+      try? fm.removeItem(at: mountDir)
+      try? fm.removeItem(at: stageDir)
+      return nil
+    }
+
+    let attachStatus = runProcess(
+      "/usr/bin/hdiutil",
+      arguments: [
+        "attach", dmgURL.path,
+        "-nobrowse", "-readonly", "-noverify",
+        "-mountpoint", mountDir.path,
+      ])
+    guard attachStatus == 0 else {
+      try? fm.removeItem(at: mountDir)
+      try? fm.removeItem(at: stageDir)
+      return nil
+    }
+
+    defer {
+      _ = runProcess("/usr/bin/hdiutil", arguments: ["detach", mountDir.path, "-force"])
+      try? fm.removeItem(at: mountDir)
+    }
+
+    let preferredApp = mountDir.appendingPathComponent("QuillDock.app")
+    let sourceApp: URL
+    if fm.fileExists(atPath: preferredApp.path) {
+      sourceApp = preferredApp
+    } else if let found = (try? fm.contentsOfDirectory(
+      at: mountDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+    ))?.first(where: { $0.pathExtension == "app" }) {
+      sourceApp = found
+    } else {
+      try? fm.removeItem(at: stageDir)
+      return nil
+    }
+
+    let infoPlistURL = sourceApp.appendingPathComponent("Contents/Info.plist")
+    let execURL = sourceApp.appendingPathComponent("Contents/MacOS/QuillDock")
+    guard fm.isExecutableFile(atPath: execURL.path),
+      let plist = NSDictionary(contentsOf: infoPlistURL),
+      (plist["CFBundleIdentifier"] as? String) == "local.quilldock.editor"
+    else {
+      try? fm.removeItem(at: stageDir)
+      return nil
+    }
+
+    let stagedApp = stageDir.appendingPathComponent(targetApp.lastPathComponent)
+    let dittoStatus = runProcess("/usr/bin/ditto", arguments: [sourceApp.path, stagedApp.path])
+    guard dittoStatus == 0 else {
+      try? fm.removeItem(at: stageDir)
+      return nil
+    }
+    _ = runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", stagedApp.path])
+
+    return StagedUpdate(
+      release: release,
+      stagedAppURL: stagedApp,
+      stageDirURL: stageDir,
+      targetAppURL: targetApp,
+      dmgURL: dmgURL)
+  }
+
+  func applyStagedUpdateAndRelaunch() {
+    guard let staged = stagedUpdate else { return }
+    let pid = ProcessInfo.processInfo.processIdentifier
+    let script = """
+      PID="$1"
+      STAGED_APP="$2"
+      TARGET_APP="$3"
+      STAGE_DIR="$4"
+      DMG_FILE="$5"
+      BACKUP_APP="${TARGET_APP}.backup.${PID}"
+
+      i=0
+      while kill -0 "$PID" 2>/dev/null; do
+        sleep 0.1
+        i=$((i + 1))
+        if [ "$i" -ge 100 ]; then
+          break
+        fi
+      done
+      sleep 0.2
+
+      rm -rf "$BACKUP_APP"
+      if [ -e "$TARGET_APP" ]; then
+        mv "$TARGET_APP" "$BACKUP_APP" || exit 1
+      fi
+
+      if mv "$STAGED_APP" "$TARGET_APP" 2>/dev/null; then
+        rm -rf "$BACKUP_APP"
+      elif /usr/bin/ditto "$STAGED_APP" "$TARGET_APP"; then
+        rm -rf "$BACKUP_APP"
+      else
+        if [ -e "$BACKUP_APP" ]; then
+          mv "$BACKUP_APP" "$TARGET_APP"
+        fi
+        exit 1
+      fi
+
+      /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
+      rm -rf "$STAGE_DIR" "$DMG_FILE"
+      /usr/bin/open -n "$TARGET_APP"
+      """
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+    proc.arguments = [
+      "-c", script, "quilldock-updater",
+      String(pid),
+      staged.stagedAppURL.path,
+      staged.targetAppURL.path,
+      staged.stageDirURL.path,
+      staged.dmgURL.path,
+    ]
+    proc.standardInput = FileHandle.nullDevice
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    do {
+      try proc.run()
+      stagedUpdate = nil
+      availableUpdate = nil
+      onStateChanged?()
+      NSApp.terminate(nil)
+    } catch {
+      NSWorkspace.shared.open(staged.dmgURL)
+      clearStagedUpdate()
+      windowController?.render(state: .verifiedOpened(staged.release))
     }
   }
 
@@ -559,38 +771,69 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
       }
     }
 
+    if verifyRes != 1 {
+      try? fm.removeItem(at: stagedURL)
+      DispatchQueue.main.async { [weak self] in
+        self?.finishDownloadFailure(meta.generation, meta.release, "SHA-256 校验失败，已删除异常安装包。")
+      }
+      return
+    }
+
+    do {
+      if fm.fileExists(atPath: destURL.path) {
+        try fm.removeItem(at: destURL)
+      }
+      try fm.moveItem(at: stagedURL, to: destURL)
+    } catch {
+      try? fm.removeItem(at: stagedURL)
+      DispatchQueue.main.async { [weak self] in
+        self?.finishDownloadFailure(meta.generation, meta.release, "保存安装包失败：\(error.localizedDescription)")
+      }
+      return
+    }
+
     DispatchQueue.main.async { [weak self] in
       guard let self = self, self.isDownloading, self.downloadGeneration == meta.generation else {
-        try? fm.removeItem(at: stagedURL)
         return
       }
-      if verifyRes != 1 {
-        try? fm.removeItem(at: stagedURL)
-        self.finishDownloadFailure(meta.generation, meta.release, "SHA-256 校验失败，已删除异常安装包。")
-        return
-      }
-      do {
-        if fm.fileExists(atPath: destURL.path) {
-          try fm.removeItem(at: destURL)
+      self.windowController?.render(state: .installing(meta.release))
+    }
+
+    let staged: StagedUpdate?
+    if let targetApp = resolveInstallTarget() {
+      staged = stageAppFromDMG(
+        dmgURL: destURL, cacheDir: cacheDir, targetApp: targetApp, release: meta.release)
+    } else {
+      staged = nil
+    }
+
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self, self.isDownloading, self.downloadGeneration == meta.generation else {
+        if let s = staged {
+          try? fm.removeItem(at: s.stageDirURL)
         }
-        try fm.moveItem(at: stagedURL, to: destURL)
-      } catch {
-        try? fm.removeItem(at: stagedURL)
-        self.finishDownloadFailure(meta.generation, meta.release, "保存安装包失败：\(error.localizedDescription)")
         return
       }
       self.activeChecksumsTask = nil
       self.activeDownloadTask = nil
       self.activeDownloadRelease = nil
-      self.availableUpdate = nil
       self.isDownloading = false
       self.metaLock.lock()
       self.lockedMeta = nil
       self.lockedLastProgressTime = 0
       self.metaLock.unlock()
-      self.onStateChanged?()
-      NSWorkspace.shared.open(destURL)
-      self.windowController?.render(state: .verifiedOpened(meta.release))
+
+      if let staged = staged {
+        self.stagedUpdate = staged
+        self.availableUpdate = meta.release
+        self.onStateChanged?()
+        self.windowController?.render(state: .readyToRelaunch(meta.release))
+      } else {
+        self.availableUpdate = nil
+        self.onStateChanged?()
+        NSWorkspace.shared.open(destURL)
+        self.windowController?.render(state: .verifiedOpened(meta.release))
+      }
     }
   }
 
@@ -646,6 +889,7 @@ final class UpdateWindowController: NSWindowController {
   var onCancel: (() -> Void)?
   var onOpenReleasePage: ((UpdateRelease) -> Void)?
   var onSkip: ((UpdateRelease) -> Void)?
+  var onInstallAndRelaunch: (() -> Void)?
   var onQuitApp: (() -> Void)?
 
   private let titleLabel = NSTextField(labelWithString: "")
@@ -660,6 +904,7 @@ final class UpdateWindowController: NSWindowController {
 
   private enum PrimaryAction {
     case download
+    case installAndRelaunch
     case quit
     case retry
     case close
@@ -810,7 +1055,8 @@ final class UpdateWindowController: NSWindowController {
     let release: UpdateRelease
     switch state {
     case .available(let r), .fetchingChecksums(let r), .downloading(let r, _, _),
-      .verifying(let r), .verifiedOpened(let r), .failed(let r, _):
+      .verifying(let r), .installing(let r), .readyToRelaunch(let r),
+      .verifiedOpened(let r), .failed(let r, _):
       release = r
     }
     currentRelease = release
@@ -831,7 +1077,7 @@ final class UpdateWindowController: NSWindowController {
       secondaryButton.title = "稍后提醒"
       secondaryCancels = false
       if release.assetURL != nil && release.checksumsURL != nil {
-        primaryButton.title = "下载并打开安装包"
+        primaryButton.title = "下载并更新"
         primaryButton.isEnabled = true
         primaryAction = .download
       } else {
@@ -897,6 +1143,38 @@ final class UpdateWindowController: NSWindowController {
       primaryButton.isEnabled = false
       primaryAction = .download
 
+    case .installing:
+      progressBar.isHidden = false
+      progressBar.isIndeterminate = true
+      progressBar.startAnimation(nil)
+      progressLabel.isHidden = false
+      progressLabel.textColor = .secondaryLabelColor
+      progressLabel.stringValue = "校验通过，正在静默解压并准备更新…"
+      skipButton.isHidden = true
+      pageButton.isHidden = false
+      secondaryButton.isHidden = true
+      secondaryCancels = false
+      primaryButton.title = "准备中…"
+      primaryButton.isEnabled = false
+      primaryAction = .download
+
+    case .readyToRelaunch:
+      progressBar.stopAnimation(nil)
+      progressBar.isIndeterminate = false
+      progressBar.doubleValue = 1.0
+      progressBar.isHidden = false
+      progressLabel.isHidden = false
+      progressLabel.textColor = .systemGreen
+      progressLabel.stringValue = "新版本已校验并准备就绪，点击「立即重启并更新」自动替换旧版本。"
+      skipButton.isHidden = true
+      pageButton.isHidden = false
+      secondaryButton.isHidden = false
+      secondaryButton.title = "稍后"
+      secondaryCancels = false
+      primaryButton.title = "立即重启并更新"
+      primaryButton.isEnabled = true
+      primaryAction = .installAndRelaunch
+
     case .verifiedOpened:
       progressBar.stopAnimation(nil)
       progressBar.isIndeterminate = false
@@ -904,7 +1182,7 @@ final class UpdateWindowController: NSWindowController {
       progressBar.isHidden = false
       progressLabel.isHidden = false
       progressLabel.textColor = .systemGreen
-      progressLabel.stringValue = "校验通过并已打开安装包，请将「轻写」拖入「应用程序」替换旧版本。"
+      progressLabel.stringValue = "当前目录无自动写入权限，已打开安装包，请手动将「轻写」拖入「应用程序」。"
       skipButton.isHidden = true
       pageButton.isHidden = false
       secondaryButton.isHidden = false
@@ -936,6 +1214,8 @@ final class UpdateWindowController: NSWindowController {
     switch primaryAction {
     case .download, .retry:
       onDownload?(rel)
+    case .installAndRelaunch:
+      onInstallAndRelaunch?()
     case .quit:
       onQuitApp?()
     case .close:

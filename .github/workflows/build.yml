@@ -163,6 +163,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout tag
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
@@ -189,15 +194,28 @@ jobs:
         run: |
           shopt -s nullglob
           assets=(release-artifacts/*)
+          if [[ "$(git cat-file -t "refs/tags/${GITHUB_REF_NAME}" 2>/dev/null || true)" == "tag" ]]; then
+            tag_notes="$(git for-each-ref --format='%(contents)' "refs/tags/${GITHUB_REF_NAME}" | sed '/^[[:space:]]*$/{$d;}')"
+            if [[ -n "${tag_notes}" ]]; then
+              printf '%s\n' "${tag_notes}" > release-notes.md
+            fi
+          fi
           if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" "${assets[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
+            if [[ -s release-notes.md ]]; then
+              gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --notes-file release-notes.md
+            fi
           else
             args=(
               --repo "${GITHUB_REPOSITORY}"
               --verify-tag
               --title "轻写 ${GITHUB_REF_NAME}"
-              --generate-notes
             )
+            if [[ -s release-notes.md ]]; then
+              args+=(--notes-file release-notes.md)
+            else
+              args+=(--generate-notes)
+            fi
             if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
               args+=(--prerelease)
             fi
