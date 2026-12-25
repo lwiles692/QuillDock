@@ -96,9 +96,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: QuillDock-Windows-${{ matrix.arch }}
-          path: |
-            dist/QuillDock-${{ steps.version.outputs.value }}-windows-${{ matrix.arch }}-setup.exe
-            dist/QuillDock-${{ matrix.arch }}.exe
+          path: dist/QuillDock-${{ steps.version.outputs.value }}-windows-${{ matrix.arch }}-setup.exe
           if-no-files-found: error
 
   release:
