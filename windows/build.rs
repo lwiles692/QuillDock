@@ -10,7 +10,7 @@ fn main() {
     println!("cargo:rerun-if-changed=resources/QuillDock.ico");
 
     let version = fs::read_to_string("../VERSION")
-        .unwrap_or_else(|_| "2.1.3".to_string())
+        .unwrap_or_else(|_| "2.1.4".to_string())
         .trim()
         .to_string();
     println!("cargo:rustc-env=QUILL_VERSION={version}");
