@@ -176,7 +176,8 @@ for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
     gh release download "${TAG}" \
         --repo "${REPO}" \
         --pattern "SHA256SUMS.txt" \
-        --output "$REMOTE_SUMS" >/dev/null 2>&1 || true
+        --output "$REMOTE_SUMS" \
+        --clobber >/dev/null 2>&1 || true
 
     merge_checksums "$REMOTE_SUMS" "$LOCAL_SUMS" "$MERGED_SUMS"
 
@@ -188,16 +189,19 @@ for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
         sleep "${VERIFY_SLEEP_SECONDS}"
     fi
 
-    : > "$VERIFY_SUMS"
+    rm -f "$VERIFY_SUMS"
     if gh release download "${TAG}" \
         --repo "${REPO}" \
         --pattern "SHA256SUMS.txt" \
-        --output "$VERIFY_SUMS" >/dev/null 2>&1; then
+        --output "$VERIFY_SUMS" \
+        --clobber; then
         if verify_local_entries_present "$VERIFY_SUMS" "$LOCAL_SUMS"; then
             echo "Verified SHA256SUMS.txt contains all local release assets."
             exit 0
         fi
         echo "Detected concurrent SHA256SUMS.txt update; re-merging..." >&2
+    else
+        echo "Warning: failed to download SHA256SUMS.txt for verification (attempt ${attempt}/${MAX_ATTEMPTS})." >&2
     fi
 done
 
